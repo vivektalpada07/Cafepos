@@ -40,8 +40,10 @@ Passwords are only a light lock for staff, not bank-level security.
 5. Project Settings → API → copy the Project URL and the anon/publishable key into `js/config.js`.
    Never put the service_role / secret key in the code.
 6. git add . → git commit -m "Connect Supabase" → git push
-7. Open the site on each device → "Connect device" → cafe email + password + a letter (A, B, C…).
-   Bills will be numbered A-1, B-1… so two devices never clash.
+7. First time on each device, the login page asks the OWNER for the cafe email + password (once).
+   After that it's the normal Staff / Owner login. Each device gets a letter automatically (A, B, C…),
+   so bills are numbered A-1, B-1… and two devices never clash.
+   The FIRST device to sign in uploads its data — sign in on the main laptop first.
 
 The top bar shows ☁️ Synced / ⏳ Uploading / ⚠️ Offline. Orders still work offline and upload later.
 Each device keeps the last ~120 days of orders; the cloud keeps everything.

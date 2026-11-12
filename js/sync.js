@@ -26,7 +26,7 @@ const Sync = (() => {
   };
   let known = L.get('known', {});   // "kind:id" -> fingerprint of what the cloud has
   let outbox = L.get('outbox', {}); // "kind:id" -> row waiting to upload
-  let applying = false, flushing = false, lastError = '', started = false, pendingRender = false, timer;
+  let applying = false, flushing = false, lastError = '', started = false, pendingRender = false, timer, connected = false;
   const saveBook = () => { L.set('known', known); L.set('outbox', outbox); };
 
   /* ---------- small helpers ---------- */
@@ -177,8 +177,8 @@ const Sync = (() => {
   async function start() {
     if (!enabled) return true;
     const { data } = await client.auth.getSession();
-    if (!data.session) return false; // show "Connect this device"
-    await boot();
+    connected = !!data.session;
+    if (connected) await boot(); // not signed in yet → login page asks the owner for the cafe email once
     return true;
   }
 
@@ -209,7 +209,8 @@ const Sync = (() => {
   // First time on this device: if the cloud already has data, the cloud wins.
   // If the cloud is empty (very first device), upload this device's data.
   async function firstSync() {
-    const rows = await fetchRows(null);
+    // only real cafe data counts (device-letter rows don't)
+    const rows = (await fetchRows(null)).filter((r) => Object.values(KINDS).includes(r.kind));
     if (rows.length) {
       const inCloud = new Set(rows.map((r) => r.kind + ':' + r.id));
       for (const key of ['orders', 'expenses', 'menu', 'staff']) {
@@ -237,35 +238,43 @@ const Sync = (() => {
     saveBook();
   }
 
-  /* ---------- "Connect this device" screen ---------- */
-  function renderConnect(msg = '') {
-    $('#app').innerHTML = `
-      <section class="login" style="--login-bg:url('images/bg.jpg')">
-        <div class="orbit"><div class="center brand">${logoHTML()}</div></div>
-        <form class="login-card" onsubmit="event.preventDefault();Sync.connect()">
-          <h1>Connect device</h1>
-          <p>One-time setup. Use the cafe's Supabase login (the owner knows it).</p>
-          <input class="input" id="cEmail" type="email" placeholder="Cafe email" autocomplete="username">
-          <input class="input" id="cPass" type="password" placeholder="Cafe password" autocomplete="current-password">
-          <input class="input" id="cDev" maxlength="2" placeholder="Device letter (A, B, C…)" value="${esc(L.get('device', ''))}"
-            style="text-transform:uppercase">
-          <p class="hint">Each device needs its own letter — it goes in front of bill numbers (A-1, B-1) so two devices never make the same bill number.
-            If the cloud already has data, it will replace the test data on this device.</p>
-          <div class="err" id="cErr">${esc(msg)}</div>
-          <button class="btn btn-primary btn-block" id="cBtn">Connect</button>
-        </form>
-      </section>`;
+  /* ---------- first sign-in on a new device (from the normal login page) ---------- */
+  const needsConnect = () => enabled && !connected;
+
+  // give this device the next free letter: A, B, C… (used in bill numbers)
+  async function claimDeviceLetter() {
+    if (L.get('device', '')) return;
+    const { data, error } = await client.from('records').select('id').eq('kind', 'device');
+    if (error) throw error;
+    const used = new Set((data || []).map((r) => r.id));
+    const letter = [...'ABCDEFGHIJKLMNOPQRSTUVWXYZ'].find((c) => !used.has(c)) || 'Z';
+    const { error: e2 } = await client.from('records').upsert([{ kind: 'device', id: letter, deleted: false,
+      data: { connectedAt: new Date().toISOString(), browser: navigator.userAgent.slice(0, 120) } }]);
+    if (e2) throw e2;
+    L.set('device', letter);
   }
+
   async function connect() {
-    const email = $('#cEmail').value.trim(), password = $('#cPass').value, dev = $('#cDev').value.trim().toUpperCase();
-    if (!/^[A-Z]{1,2}$/.test(dev)) return ($('#cErr').textContent = 'Device letter must be A–Z');
-    $('#cBtn').disabled = true; $('#cBtn').textContent = 'Connecting…';
+    const email = $('#lemail').value.trim(), password = $('#lpass').value;
+    const btn = document.querySelector('.login-card .btn-primary'), err = $('#lerr');
+    if (!email || !password) return (err.textContent = 'Enter the cafe email and password');
+    btn.disabled = true; btn.textContent = 'Signing in…'; err.textContent = '';
     const { error } = await client.auth.signInWithPassword({ email, password });
-    if (error) return renderConnect(error.message);
-    L.set('device', dev);
-    $('#cBtn').textContent = 'Downloading cafe data…';
-    try { await boot(); } catch (e) { return renderConnect('Connected, but sync failed: ' + (e.message || e)); }
+    if (error) { btn.disabled = false; btn.textContent = 'Sign in'; return (err.textContent = error.message === 'Invalid login credentials' ? 'Wrong email or password' : error.message); }
+    try {
+      btn.textContent = 'Loading cafe data…';
+      await claimDeviceLetter();
+      connected = true;
+      await boot();
+    } catch (e) {
+      btn.disabled = false; btn.textContent = 'Sign in';
+      return (err.textContent = 'Signed in, but loading data failed: ' + (e.message || e));
+    }
+    S.user = { role: 'owner', id: 'owner', name: 'Owner' };
+    sessionStorage.setItem('cv_user', JSON.stringify(S.user));
+    S.view = 'desk'; O.view = 'settings';
     render();
+    toast(`This device is now connected as “${device()}”`);
   }
   async function disconnect() {
     const n = Object.keys(outbox).length;
@@ -301,5 +310,5 @@ const Sync = (() => {
 
   const device = () => (enabled ? L.get('device', '') : '');
 
-  return { enabled, start, onLocalSave, renderConnect, connect, disconnect, badge, settingsHTML, now, device };
+  return { enabled, start, needsConnect, onLocalSave, connect, disconnect, badge, settingsHTML, now, device };
 })();

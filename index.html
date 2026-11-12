@@ -27,9 +27,7 @@
 <script src="js/sync.js"></script>
 <script>
   // with cloud: make sure this device is connected first, then show the app
-  Sync.start()
-    .then((ok) => (ok ? render() : Sync.renderConnect()))
-    .catch((e) => { console.error(e); render(); });
+  Sync.start().catch((e) => console.error(e)).finally(render);
   if ('serviceWorker' in navigator && location.protocol !== 'file:') {
     navigator.serviceWorker.register('sw.js');
   }

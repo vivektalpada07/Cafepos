@@ -216,3 +216,4 @@ input,select,textarea{font:inherit;color:inherit}
 .sync.ok{background:#e5efe3;color:#4d7347}
 .sync.wait{background:#fbefe0;color:#b07a2a}
 .sync.off,.sync.err{background:#f5e0da;color:var(--red)}
+[hidden]{display:none!important}

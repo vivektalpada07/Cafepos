@@ -154,24 +154,27 @@ function renderLogin() {
     const x = 50 + 36 * Math.cos(a), y = 50 + 36 * Math.sin(a);
     return `<div class="food" style="left:${x}%;top:${y}%;animation-delay:${i * 70}ms">${photo(it)}</div>`;
   }).join('');
-  const r = S.loginRole;
+  // New device + cloud on: the owner signs in once with the cafe email (no separate setup screen)
+  const firstTime = typeof Sync !== 'undefined' && Sync.needsConnect();
+  const r = firstTime ? 'owner' : S.loginRole;
   $('#app').innerHTML = `
     <section class="login" style="--login-bg:url('images/bg.jpg')">
       <div class="orbit"><div class="ring"></div>${foods}<div class="center brand">${logoHTML()}</div></div>
-      <form class="login-card" onsubmit="event.preventDefault();login()">
-        <h1>Welcome back</h1>
-        <p>${r === 'staff' ? 'Sign in to start taking orders' : 'Owner sign in'}</p>
-        <div class="pill-group">
+      <form class="login-card" onsubmit="event.preventDefault();${firstTime ? 'Sync.connect()' : 'login()'}">
+        <h1>Welcome${firstTime ? '' : ' back'}</h1>
+        <p>${firstTime ? 'First time on this device — owner, please sign in with the cafe email' : r === 'staff' ? 'Sign in to start taking orders' : 'Owner sign in'}</p>
+        <div class="pill-group" ${firstTime ? 'hidden' : ''}>
           <button type="button" class="pill ${r === 'staff' ? 'on' : ''}" onclick="S.loginRole='staff';renderLogin()">Staff</button>
           <button type="button" class="pill ${r === 'owner' ? 'on' : ''}" onclick="S.loginRole='owner';renderLogin()">Owner</button>
         </div>
         ${r === 'staff' ? '<input class="input" id="lid" placeholder="Staff ID number" inputmode="numeric" autocomplete="username">' : ''}
-        <input class="input" id="lpass" type="password" placeholder="Password" inputmode="numeric" autocomplete="current-password">
+        ${firstTime ? '<input class="input" id="lemail" type="email" placeholder="Cafe email" autocomplete="username">' : ''}
+        <input class="input" id="lpass" type="password" placeholder="Password" ${firstTime ? '' : 'inputmode="numeric"'} autocomplete="current-password">
         <div class="err" id="lerr"></div>
         <button class="btn btn-primary btn-block">Sign in</button>
       </form>
     </section>`;
-  ($('#lid') || $('#lpass')).focus();
+  ($('#lid') || $('#lemail') || $('#lpass')).focus();
 }
 
 function login() {
@@ -179,6 +182,7 @@ function login() {
   if (S.loginRole === 'owner') {
     if (pass !== settings.ownerPass) return ($('#lerr').textContent = 'Wrong password');
     S.user = { role: 'owner', id: 'owner', name: 'Owner' };
+    if (typeof O !== 'undefined') O.view = 'dash';
   } else {
     const id = $('#lid').value.trim();
     const st = staffList.find((s) => s.id === id && s.pass === pass);
