@@ -44,10 +44,12 @@ function renderOwner() {
     <header class="topbar">
       <div class="brand">${logoHTML()} <i style="color:var(--muted);font-size:20px">owner panel</i></div>
       ${nav('dash', '📊 Dashboard')}${nav('orders', '🧾 Orders')}${nav('exp', '💸 Expenses')}${nav('menu', '🍽️ Menu')}${nav('settings', '⚙️ Settings')}
+      <span id="syncBadge" class="sync"></span>
       <span class="who">Owner</span>
       <button class="btn btn-ghost" style="padding:8px 14px" onclick="logout()">Sign out</button>
     </header>
     <main id="main" class="page"></main>`;
+  Sync.badge();
   ({ dash: ownerDash, orders: ownerOrders, exp: ownerExpenses, menu: ownerMenu, settings: ownerSettings })[O.view]();
 }
 
@@ -154,7 +156,8 @@ function exportCSV() {
 }
 function exportJSON() {
   const data = {};
-  Object.keys(localStorage).filter((k) => k.startsWith('cv_')).forEach((k) => (data[k] = localStorage.getItem(k)));
+  // cv__ keys are sync bookkeeping for this device only — not part of the backup
+  Object.keys(localStorage).filter((k) => k.startsWith('cv_') && !k.startsWith('cv__')).forEach((k) => (data[k] = localStorage.getItem(k)));
   download(`cafe-backup-${dayKey()}.json`, JSON.stringify({ app: 'cafe-pos', at: new Date().toISOString(), data }), 'application/json');
   DB.set('lastBackup', new Date().toISOString());
   toast('Backup downloaded');
@@ -166,9 +169,10 @@ function restoreJSON(file) {
     try {
       const j = JSON.parse(r.result);
       if (j.app !== 'cafe-pos') throw new Error('Not a cafe backup file');
-      if (!confirm(`Restore backup from ${new Date(j.at).toLocaleString('en-IN')}?\nThis REPLACES all current data on this device.`)) return;
-      Object.keys(localStorage).filter((k) => k.startsWith('cv_')).forEach((k) => localStorage.removeItem(k));
-      Object.entries(j.data).forEach(([k, v]) => localStorage.setItem(k, v));
+      const cloudWarn = Sync.enabled ? '\n\nCloud sync is ON: this also replaces the data on ALL devices (orders made after this backup will be removed).' : '';
+      if (!confirm(`Restore backup from ${new Date(j.at).toLocaleString('en-IN')}?\nThis REPLACES all current data on this device.${cloudWarn}`)) return;
+      Object.keys(localStorage).filter((k) => k.startsWith('cv_') && !k.startsWith('cv__')).forEach((k) => localStorage.removeItem(k));
+      Object.entries(j.data).filter(([k]) => !k.startsWith('cv__')).forEach(([k, v]) => localStorage.setItem(k, v));
       alert('Restored. The app will reload.'); location.reload();
     } catch (e) { alert('Could not restore: ' + e.message); }
   };
@@ -360,7 +364,9 @@ function ownerSettings() {
         <p class="hint">Last backup: ${last ? new Date(last).toLocaleString('en-IN') : 'never'}</p>
       </form>
       <div class="panel">
-        <h3>Staff accounts</h3>
+        <h3>Cloud</h3>
+        ${Sync.settingsHTML()}
+        <h3 style="margin-top:8px">Staff accounts</h3>
         ${staffList.some((x) => x.pass === '1234') ? '<p class="hint">Someone still uses password 1234 — remove the default Staff 101 and add your real staff.</p>' : ''}
         <div class="elist">${staffList.map((x) => `
           <div class="erow"><div><b>${esc(x.id)}</b> · ${esc(x.name)}</div>

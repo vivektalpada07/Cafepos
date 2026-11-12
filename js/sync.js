@@ -1,0 +1,305 @@
+/* ================================================================
+   CLOUD SYNC (Supabase) — shares data between all cafe devices.
+
+   How it works (in plain words):
+   1. Every save goes to this device first (localStorage) — so it's instant
+      and works with no internet.
+   2. Changed records go into an "outbox" and are uploaded to Supabase.
+      No internet? They wait and upload when it comes back.
+   3. Other devices get the change live (Realtime) and update their screen.
+   4. If two devices change the SAME record, the last save wins.
+
+   If CLOUD.url / CLOUD.key in config.js are empty, this file does nothing
+   and the app runs on one device like before.
+================================================================ */
+const Sync = (() => {
+  const enabled = !!(window.supabase && CLOUD.url && CLOUD.key);
+  const client = enabled ? supabase.createClient(CLOUD.url, CLOUD.key) : null;
+
+  const KEEP_DAYS = 120; // this device keeps ~4 months of orders; the cloud keeps everything
+  const KINDS = { orders: 'order', expenses: 'expense', menu: 'menu', staff: 'staff', settings: 'settings' };
+
+  // sync bookkeeping lives in "cv__" keys (never synced, never in backups)
+  const L = {
+    get(k, d) { try { return JSON.parse(localStorage.getItem('cv__' + k)) ?? d; } catch { return d; } },
+    set(k, v) { localStorage.setItem('cv__' + k, JSON.stringify(v)); },
+  };
+  let known = L.get('known', {});   // "kind:id" -> fingerprint of what the cloud has
+  let outbox = L.get('outbox', {}); // "kind:id" -> row waiting to upload
+  let applying = false, flushing = false, lastError = '', started = false, pendingRender = false, timer;
+  const saveBook = () => { L.set('known', known); L.set('outbox', outbox); };
+
+  /* ---------- small helpers ---------- */
+  function fp(obj) { // fingerprint: short hash of a record's JSON
+    const s = JSON.stringify(obj); let h1 = 0xdeadbeef, h2 = 0x41c6ce57;
+    for (let i = 0; i < s.length; i++) { const c = s.charCodeAt(i); h1 = Math.imul(h1 ^ c, 2654435761); h2 = Math.imul(h2 ^ c, 1597334677); }
+    h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+    h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+    return (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(36);
+  }
+  const live = (key) => ({ orders, expenses, menu, staff: staffList })[key]; // the app's arrays
+  const cutoff = () => { const d = new Date(); d.setDate(d.getDate() - KEEP_DAYS); return dayKey(d); };
+
+  // turn one storage key into { "kind:id": record }
+  function recordsOf(key, value) {
+    const kind = KINDS[key], out = {};
+    if (key === 'settings') { out['settings:main'] = value; return out; }
+    value.forEach((r, i) => { out[kind + ':' + r.id] = key === 'menu' ? { ...r, pos: i } : r; });
+    return out;
+  }
+
+  /* ---------- 1. local save → find what changed → outbox ---------- */
+  function onLocalSave(key, value) {
+    if (!enabled || !started || applying || !(key in KINDS)) return;
+    const kind = KINDS[key];
+    const cur = recordsOf(key, value);
+    for (const [k, data] of Object.entries(cur)) {
+      const f = fp(data);
+      if (known[k] !== f) { known[k] = f; outbox[k] = { kind, id: k.slice(kind.length + 1), data, deleted: false }; }
+    }
+    for (const k of Object.keys(known)) {
+      if (k.startsWith(kind + ':') && !(k in cur)) {
+        delete known[k]; outbox[k] = { kind, id: k.slice(kind.length + 1), data: {}, deleted: true };
+      }
+    }
+    saveBook(); badge();
+    clearTimeout(timer); timer = setTimeout(flush, 300);
+  }
+
+  /* ---------- 2. upload the outbox ---------- */
+  async function flush() {
+    if (!enabled || !started || flushing) return;
+    const keys = Object.keys(outbox);
+    if (!keys.length || !navigator.onLine) return badge();
+    flushing = true;
+    try {
+      for (let i = 0; i < keys.length; i += 200) {
+        const batch = keys.slice(i, i + 200).map((k) => [k, outbox[k]]);
+        const { error } = await client.from('records').upsert(batch.map(([, row]) => row));
+        if (error) throw error;
+        batch.forEach(([k, row]) => { if (outbox[k] === row) delete outbox[k]; }); // keep it if it changed meanwhile
+      }
+      lastError = '';
+    } catch (e) {
+      lastError = e.message || String(e);
+      console.warn('[sync] upload failed', e);
+    }
+    flushing = false; saveBook(); badge();
+    if (Object.keys(outbox).length && !lastError) setTimeout(flush, 500);
+  }
+
+  /* ---------- 3. download changes from the cloud ---------- */
+  async function fetchRows(sinceISO) {
+    const all = [];
+    for (let page = 0; ; page++) {
+      let q = client.from('records').select('*').order('updated_at', { ascending: true }).range(page * 1000, page * 1000 + 999);
+      if (sinceISO) q = q.gt('updated_at', sinceISO);
+      const { data, error } = await q;
+      if (error) throw error;
+      all.push(...data);
+      if (data.length < 1000) return all;
+    }
+  }
+  async function pull() {
+    if (!navigator.onLine) return;
+    const last = L.get('lastPull', null);
+    // 2-minute overlap so a slow save from another device is never skipped
+    const since = last ? new Date(new Date(last).getTime() - 120000).toISOString() : null;
+    try {
+      const rows = await fetchRows(since);
+      apply(rows);
+      const max = rows.reduce((m, r) => (r.updated_at > m ? r.updated_at : m), last || '');
+      if (max) L.set('lastPull', max);
+      lastError = '';
+    } catch (e) { lastError = e.message || String(e); console.warn('[sync] download failed', e); }
+    badge();
+  }
+
+  // put cloud rows into the app's data
+  function apply(rows) {
+    if (!rows.length) return;
+    const touched = new Set();
+    const old = cutoff();
+    for (const r of rows) {
+      const k = r.kind + ':' + r.id;
+      if (outbox[k]) continue; // we have a newer local change waiting to upload — ours wins
+      const key = Object.keys(KINDS).find((x) => KINDS[x] === r.kind);
+      if (!key) continue;
+      touched.add(key);
+      if (key === 'settings') {
+        if (!r.deleted) settings = { ...DEFAULT_SETTINGS, ...r.data };
+        continue;
+      }
+      const arr = live(key), i = arr.findIndex((x) => x.id === r.id);
+      if (r.deleted) { if (i >= 0) arr.splice(i, 1); delete known[k]; continue; }
+      if (key === 'orders' && r.data.status !== 'open' && dayKey(r.data.createdAt) < old) continue;
+      if (i >= 0) arr[i] = r.data; else arr.push(r.data);
+    }
+    if (!touched.size) return;
+    if (touched.has('orders')) orders.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+    if (touched.has('menu')) menu.sort((a, b) => (a.pos ?? 0) - (b.pos ?? 0));
+    applying = true;
+    touched.forEach((key) => {
+      const value = key === 'settings' ? settings : live(key);
+      DB.set(key, value);
+      for (const [k, data] of Object.entries(recordsOf(key, value))) if (!outbox[k]) known[k] = fp(data);
+    });
+    applying = false;
+    saveBook();
+    rerender();
+  }
+
+  /* ---------- 4. keep the screen fresh without disturbing typing ---------- */
+  function rerender() {
+    const a = document.activeElement;
+    if ((a && /INPUT|SELECT|TEXTAREA/.test(a.tagName)) || document.querySelector('#modal-root .overlay')) { pendingRender = true; return; }
+    pendingRender = false;
+    if (!S.user) return;
+    if (S.user.role === 'owner') renderOwner();
+    else if (S.view === 'desk' && $('#items')) { renderCats(); renderItems(); renderCart(); }
+    else render();
+  }
+  document.addEventListener('focusout', () => setTimeout(() => { if (pendingRender) rerender(); }, 400));
+
+  /* ---------- this device keeps only recent orders (cloud has all) ---------- */
+  function prune() {
+    const old = cutoff();
+    const drop = orders.filter((o) => o.status !== 'open' && dayKey(o.createdAt) < old);
+    if (!drop.length) return;
+    drop.forEach((o) => { delete known['order:' + o.id]; });
+    const keep = orders.filter((o) => !drop.includes(o));
+    orders.length = 0; orders.push(...keep);
+    applying = true; DB.set('orders', orders); applying = false;
+    saveBook();
+  }
+
+  /* ---------- start-up ---------- */
+  async function start() {
+    if (!enabled) return true;
+    const { data } = await client.auth.getSession();
+    if (!data.session) return false; // show "Connect this device"
+    await boot();
+    return true;
+  }
+
+  async function boot() {
+    started = true;
+    prune();
+    if (!L.get('lastPull', null)) await firstSync();
+    else {
+      // anything changed locally that the cloud doesn't know yet (e.g. a restored backup)
+      onLocalSave('settings', settings); onLocalSave('staff', staffList);
+      onLocalSave('menu', menu); onLocalSave('expenses', expenses); onLocalSave('orders', orders);
+      await pull();
+    }
+    flush();
+    client.channel('cafe-records')
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'records' }, (p) => {
+        if (p.new && p.new.kind) {
+          apply([p.new]);
+          if (p.new.updated_at > (L.get('lastPull', '') || '')) L.set('lastPull', p.new.updated_at);
+        }
+      })
+      .subscribe();
+    window.addEventListener('online', () => { flush(); pull(); });
+    window.addEventListener('offline', badge);
+    setInterval(() => { flush(); pull(); }, 60000); // safety net every minute
+  }
+
+  // First time on this device: if the cloud already has data, the cloud wins.
+  // If the cloud is empty (very first device), upload this device's data.
+  async function firstSync() {
+    const rows = await fetchRows(null);
+    if (rows.length) {
+      const inCloud = new Set(rows.map((r) => r.kind + ':' + r.id));
+      for (const key of ['orders', 'expenses', 'menu', 'staff']) {
+        const arr = live(key), kind = KINDS[key];
+        const keep = arr.filter((r) => inCloud.has(kind + ':' + r.id));
+        arr.length = 0; arr.push(...keep);
+      }
+      known = {}; outbox = {};
+      apply(rows);
+      // make sure every key is written + fingerprinted even if nothing was "touched"
+      applying = true;
+      for (const key of Object.keys(KINDS)) {
+        const value = key === 'settings' ? settings : live(key);
+        DB.set(key, value);
+        for (const [k, data] of Object.entries(recordsOf(key, value))) known[k] = fp(data);
+      }
+      applying = false;
+      L.set('lastPull', rows.reduce((m, r) => (r.updated_at > m ? r.updated_at : m), ''));
+    } else {
+      known = {}; outbox = {};
+      onLocalSave('settings', settings); onLocalSave('staff', staffList);
+      onLocalSave('menu', menu); onLocalSave('expenses', expenses); onLocalSave('orders', orders);
+      L.set('lastPull', new Date(0).toISOString());
+    }
+    saveBook();
+  }
+
+  /* ---------- "Connect this device" screen ---------- */
+  function renderConnect(msg = '') {
+    $('#app').innerHTML = `
+      <section class="login" style="--login-bg:url('images/bg.jpg')">
+        <div class="orbit"><div class="center brand">${logoHTML()}</div></div>
+        <form class="login-card" onsubmit="event.preventDefault();Sync.connect()">
+          <h1>Connect device</h1>
+          <p>One-time setup. Use the cafe's Supabase login (the owner knows it).</p>
+          <input class="input" id="cEmail" type="email" placeholder="Cafe email" autocomplete="username">
+          <input class="input" id="cPass" type="password" placeholder="Cafe password" autocomplete="current-password">
+          <input class="input" id="cDev" maxlength="2" placeholder="Device letter (A, B, C…)" value="${esc(L.get('device', ''))}"
+            style="text-transform:uppercase">
+          <p class="hint">Each device needs its own letter — it goes in front of bill numbers (A-1, B-1) so two devices never make the same bill number.
+            If the cloud already has data, it will replace the test data on this device.</p>
+          <div class="err" id="cErr">${esc(msg)}</div>
+          <button class="btn btn-primary btn-block" id="cBtn">Connect</button>
+        </form>
+      </section>`;
+  }
+  async function connect() {
+    const email = $('#cEmail').value.trim(), password = $('#cPass').value, dev = $('#cDev').value.trim().toUpperCase();
+    if (!/^[A-Z]{1,2}$/.test(dev)) return ($('#cErr').textContent = 'Device letter must be A–Z');
+    $('#cBtn').disabled = true; $('#cBtn').textContent = 'Connecting…';
+    const { error } = await client.auth.signInWithPassword({ email, password });
+    if (error) return renderConnect(error.message);
+    L.set('device', dev);
+    $('#cBtn').textContent = 'Downloading cafe data…';
+    try { await boot(); } catch (e) { return renderConnect('Connected, but sync failed: ' + (e.message || e)); }
+    render();
+  }
+  async function disconnect() {
+    const n = Object.keys(outbox).length;
+    if (n && !confirm(`${n} change(s) haven't uploaded yet and will be LOST. Disconnect anyway?`)) return;
+    if (!n && !confirm('Disconnect this device from the cloud? You will need the cafe email + password to connect again.')) return;
+    await client.auth.signOut();
+    ['known', 'outbox', 'lastPull'].forEach((k) => localStorage.removeItem('cv__' + k));
+    sessionStorage.removeItem('cv_user');
+    location.reload();
+  }
+
+  /* ---------- status badge in the top bar ---------- */
+  function badge() {
+    const el = document.getElementById('syncBadge');
+    if (!el) return;
+    if (!enabled) { el.textContent = ''; return; }
+    const n = Object.keys(outbox).length;
+    let t, c;
+    if (!navigator.onLine) { t = `⚠️ Offline${n ? ' · ' + n + ' waiting' : ''}`; c = 'off'; }
+    else if (lastError) { t = '⚠️ Sync problem'; c = 'err'; }
+    else if (n) { t = `⏳ Uploading ${n}`; c = 'wait'; }
+    else { t = '☁️ Synced'; c = 'ok'; }
+    el.textContent = t; el.className = 'sync ' + c; el.title = lastError;
+  }
+
+  function settingsHTML() {
+    if (!enabled) return `<p class="hint">☁️ Cloud sync is off — data is only on this device. Add your Supabase URL + key in <b>js/config.js</b> to share data between devices.</p>`;
+    return `<div class="erow"><div><b>☁️ Cloud sync on</b><div class="meta">This device: <b>${esc(device())}</b> · ${Object.keys(outbox).length} waiting to upload${lastError ? ' · Error: ' + esc(lastError) : ''}</div></div>
+      <div><button type="button" class="btn btn-ghost" onclick="Sync.now()">Sync now</button>
+      <button type="button" class="btn btn-ghost danger" onclick="Sync.disconnect()">Disconnect</button></div></div>`;
+  }
+  async function now() { await flush(); await pull(); toast(lastError ? 'Sync problem: ' + lastError : 'Synced'); if (S.user?.role === 'owner') renderOwner(); }
+
+  const device = () => (enabled ? L.get('device', '') : '');
+
+  return { enabled, start, onLocalSave, renderConnect, connect, disconnect, badge, settingsHTML, now, device };
+})();

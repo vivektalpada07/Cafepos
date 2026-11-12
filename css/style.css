@@ -209,3 +209,10 @@ input,select,textarea{font:inherit;color:inherit}
   .mrow.add{border:0}
   .topbar .nav{padding:8px 10px}
 }
+
+/* ================= cloud sync badge ================= */
+.sync{font-size:12px;font-weight:500;padding:5px 10px;border-radius:999px;white-space:nowrap}
+.sync:empty{display:none}
+.sync.ok{background:#e5efe3;color:#4d7347}
+.sync.wait{background:#fbefe0;color:#b07a2a}
+.sync.off,.sync.err{background:#f5e0da;color:var(--red)}

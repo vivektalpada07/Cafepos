@@ -9,8 +9,10 @@
 const DB = {
   get(k, d) { try { const v = JSON.parse(localStorage.getItem('cv_' + k)); return v ?? d; } catch { return d; } },
   set(k, v) {
-    try { localStorage.setItem('cv_' + k, JSON.stringify(v)); return true; }
+    try { localStorage.setItem('cv_' + k, JSON.stringify(v)); }
     catch (e) { alert('Device storage is full! Take a backup, then remove some menu photos or old data.'); return false; }
+    if (typeof Sync !== 'undefined') Sync.onLocalSave(k, v); // upload to cloud (js/sync.js)
+    return true;
   },
 };
 
@@ -88,9 +90,13 @@ function calc(items, discount) {
 function openOrderForTable(t) {
   return orders.find((o) => o.status === 'open' && o.type === 'dine' && o.table === t);
 }
+// Bill numbers restart daily. With cloud sync each device has a letter, so
+// tablet A makes A-1, A-2… and tablet B makes B-1, B-2… (never the same number).
+function deviceCode() { return typeof Sync !== 'undefined' ? Sync.device() : ''; }
 function nextBillNo() {
-  const today = orders.filter((o) => dayKey(o.createdAt) === dayKey());
-  return today.length + 1;
+  const dev = deviceCode();
+  const n = orders.filter((o) => dayKey(o.createdAt) === dayKey() && (o.device || '') === dev).length + 1;
+  return dev ? dev + '-' + n : n;
 }
 
 function saveCartAsOrder() {
@@ -98,10 +104,14 @@ function saveCartAsOrder() {
   const m = calc(c.items, c.discount);
   const now = new Date().toISOString();
   let o = c.orderId && orders.find((x) => x.id === c.orderId);
+  if (o && o.status !== 'open') { // e.g. settled on another device meanwhile
+    toast(`Bill #${o.no} was already ${o.status} — starting a new order`);
+    c.orderId = null; o = null;
+  }
   if (!o) {
     o = {
       id: 'o' + Date.now(), no: nextBillNo(), createdAt: now,
-      staffId: S.user.id, staffName: S.user.name, status: 'open',
+      staffId: S.user.id, staffName: S.user.name, status: 'open', device: deviceCode(),
     };
     orders.push(o);
     c.orderId = o.id;
@@ -126,10 +136,12 @@ function render() {
     <header class="topbar">
       <div class="brand">${logoHTML()}</div>
       ${nav('desk', '🧾 Order desk')}${nav('tables', '🪑 Tables')}${nav('mine', '📋 My orders')}
+      <span id="syncBadge" class="sync"></span>
       <span class="who">${esc(S.user.name)}</span>
       <button class="btn btn-ghost" style="padding:8px 14px" onclick="logout()">Sign out</button>
     </header>
     <main id="main"></main>`;
+  if (typeof Sync !== 'undefined') Sync.badge();
   ({ desk: renderDesk, tables: renderTables, mine: renderMine })[S.view]();
 }
 function go(v) { S.view = v; render(); }
