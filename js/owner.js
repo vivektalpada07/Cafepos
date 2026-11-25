@@ -320,7 +320,7 @@ function delItem(id) {
 }
 function resetMenu() {
   if (!confirm('Replace your edited menu with the default list from menu.js?')) return;
-  menu = DEFAULT_MENU.map((m) => ({ ...m })); localStorage.removeItem('cv_menu'); ownerMenu();
+  menu = DEFAULT_MENU.map((m) => ({ ...m })); saveMenu(); ownerMenu(); // saveMenu also syncs to other devices
 }
 // shrink photo to max 400px so it fits in device storage
 function setPhoto(id, file) {

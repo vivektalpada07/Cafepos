@@ -17,8 +17,9 @@ const DB = {
 };
 
 const DEFAULT_SETTINGS = {
-  cafeName: 'eats',             // shown on receipts + header if no logo image
+  cafeName: 'MiHo',             // shown on receipts + header if no logo image
   address: 'Rohtak, Haryana',
+  menuVersion: 0,               // which menu.js version this cafe is on
   gstin: '',                     // add your GSTIN when you have it
   upiId: 'yourupi@bank',         // owner changes this in Part 2 (Settings)
   payeeName: 'Cafe',
@@ -35,6 +36,22 @@ let orders = DB.get('orders', []);
 let menu = DB.get('menu', null) || DEFAULT_MENU.map((m) => ({ ...m }));
 
 const saveOrders = () => DB.set('orders', orders);
+
+// When the developer raises MENU_VERSION in menu.js, switch every device to the new menu.
+// Owner's photos and "Sold out" switches are kept for items with the same id.
+function applyMenuVersion() {
+  if ((settings.menuVersion || 0) >= MENU_VERSION) return;
+  const old = new Map(menu.map((m) => [m.id, m]));
+  menu = DEFAULT_MENU.map((m) => {
+    const o = old.get(m.id);
+    return o ? { ...m, img: o.img || m.img, ...(o.available === false ? { available: false } : {}) } : { ...m };
+  });
+  DB.set('menu', menu);
+  if (settings.cafeName === 'eats') settings.cafeName = 'MiHo';
+  settings.menuVersion = MENU_VERSION;
+  DB.set('settings', settings);
+  if (!CATEGORIES.some((c) => c.id === S.cat)) S.cat = CATEGORIES[0].id;
+}
 
 /* ---------- app state ---------- */
 const S = {
@@ -229,6 +246,7 @@ function renderItems() {
     return `<div class="item">
       <div class="ph">${photo(m)}</div>
       <h3>${esc(m.name)}${inCart ? `<span class="qtybadge">×${inCart.qty}</span>` : ''}</h3>
+      ${m.desc ? `<p class="desc">${esc(m.desc)}</p>` : ''}
       <div class="row"><span class="price">${rs(m.price)}</span>
         <button class="add" onclick="addItem('${m.id}')">Add to cart</button></div>
     </div>`;
@@ -296,7 +314,7 @@ function renderCart() {
     </div>
     ${c.type === 'dine' ? `<div class="tables-mini">${tables}</div>` : ''}
     <div class="lines">${lines}</div>
-    <input class="input" placeholder="Note (less sugar, extra shot...)" value="${esc(c.note)}" oninput="S.cart.note=this.value">
+    <input class="input" placeholder="Note (protein, grain, sourdough/focaccia, less sugar…)" value="${esc(c.note)}" oninput="S.cart.note=this.value">
     <input class="input" type="number" min="0" inputmode="numeric" placeholder="Discount ₹ (max ${settings.maxDiscountPct}%)"
       value="${c.discount || ''}" onchange="setDiscount(this.value)">
     <div class="sum"><span>Subtotal</span><span>${rs(m.subtotal)}</span></div>
