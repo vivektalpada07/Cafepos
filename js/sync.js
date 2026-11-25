@@ -147,6 +147,7 @@ const Sync = (() => {
     applying = false;
     saveBook();
     rerender();
+    if (touched.has('orders') && typeof onOrdersSynced === 'function') onOrdersSynced();
   }
 
   /* ---------- 4. keep the screen fresh without disturbing typing ---------- */
@@ -266,6 +267,7 @@ const Sync = (() => {
       await claimDeviceLetter();
       connected = true;
       await boot();
+      applyMenuVersion(); // cloud may still hold an older menu — switch to the one in menu.js
     } catch (e) {
       btn.disabled = false; btn.textContent = 'Sign in';
       return (err.textContent = 'Signed in, but loading data failed: ' + (e.message || e));

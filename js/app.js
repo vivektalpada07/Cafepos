@@ -63,7 +63,7 @@ const S = {
   cart: null,
 };
 function newCart() {
-  return { orderId: null, type: 'dine', table: null, items: [], note: '', discount: 0 };
+  return { orderId: null, type: 'dine', table: null, items: [], note: '', discount: 0, customer: '' };
 }
 S.cart = newCart();
 
@@ -75,6 +75,13 @@ const rs = (n) => (n < 0 ? '−₹' : '₹') + Math.abs(Math.round(n)).toLocaleS
 const dayKey = (d = new Date()) => new Date(d).toLocaleDateString('en-CA');
 const timeStr = (iso) => new Date(iso).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' });
 const findItem = (id) => menu.find((m) => m.id === id);
+// "Mexican Fiesta Bowl (Herb paneer · Quinoa)" — used on bills, kitchen, lists
+const lineLabel = (l) => (l.opts ? `${l.name} (${l.opts})` : l.name);
+const itemsText = (o) => o.items.map((l) => l.qty + '× ' + lineLabel(l)).join(', ');
+const whoFor = (o) => (o.type === 'dine' ? 'Table ' + o.table : 'Takeaway' + (o.customer ? ' · ' + o.customer : ''));
+// money split for cash / UPI / split payments
+const payCash = (o) => (!o.payment ? 0 : o.payment.method === 'cash' ? o.total : o.payment.method === 'split' ? o.payment.cash : 0);
+const payUpi = (o) => (!o.payment ? 0 : o.payment.method === 'upi' ? o.total : o.payment.method === 'split' ? o.payment.upi : 0);
 
 function toast(msg) {
   const t = $('#toast'); t.textContent = msg; t.classList.add('show');
@@ -133,9 +140,13 @@ function saveCartAsOrder() {
     orders.push(o);
     c.orderId = o.id;
   }
+  // anything new or changed goes (back) to the kitchen screen
+  const items = c.items.map((l) => ({ ...l }));
+  if (!o.items || JSON.stringify(o.items) !== JSON.stringify(items)) { o.kitchen = 'new'; o.kitchenAt = now; }
   Object.assign(o, {
     updatedAt: now, type: c.type, table: c.type === 'dine' ? c.table : null,
-    items: c.items.map((l) => ({ ...l })), note: c.note,
+    customer: c.type === 'take' ? (c.customer || '').trim() : '',
+    items, note: c.note,
     subtotal: m.subtotal, discount: m.discount, gstPct: m.gstPct, gst: m.gst, total: m.total,
   });
   saveOrders();
@@ -152,14 +163,14 @@ function render() {
   $('#app').innerHTML = `
     <header class="topbar">
       <div class="brand">${logoHTML()}</div>
-      ${nav('desk', '🧾 Order desk')}${nav('tables', '🪑 Tables')}${nav('mine', '📋 My orders')}
+      ${nav('desk', '🧾 Order desk')}${nav('tables', '🪑 Tables')}${nav('kitchen', '👨‍🍳 Kitchen')}${nav('mine', '📋 My orders')}
       <span id="syncBadge" class="sync"></span>
       <span class="who">${esc(S.user.name)}</span>
       <button class="btn btn-ghost" style="padding:8px 14px" onclick="logout()">Sign out</button>
     </header>
     <main id="main"></main>`;
   if (typeof Sync !== 'undefined') Sync.badge();
-  ({ desk: renderDesk, tables: renderTables, mine: renderMine })[S.view]();
+  ({ desk: renderDesk, tables: renderTables, kitchen: renderKitchen, mine: renderMine })[S.view]();
 }
 function go(v) { S.view = v; render(); }
 
@@ -207,6 +218,7 @@ function login() {
     S.user = { role: 'staff', id: st.id, name: st.name };
   }
   sessionStorage.setItem('cv_user', JSON.stringify(S.user));
+  S.readySeen = new Set(orders.filter((o) => o.kitchen === 'ready').map((o) => o.id));
   S.view = 'desk'; S.cart = newCart(); render();
 }
 function logout() {
@@ -242,7 +254,8 @@ function renderItems() {
   const list = q ? avail.filter((m) => m.name.toLowerCase().includes(q)) : avail.filter((m) => m.cat === S.cat);
   if (q) renderCats();
   $('#items').innerHTML = list.length ? list.map((m) => {
-    const inCart = S.cart.items.find((l) => l.id === m.id);
+    const qty = S.cart.items.filter((l) => l.id === m.id).reduce((a, l) => a + l.qty, 0);
+    const inCart = qty ? { qty } : null;
     return `<div class="item">
       <div class="ph">${photo(m)}</div>
       <h3>${esc(m.name)}${inCart ? `<span class="qtybadge">×${inCart.qty}</span>` : ''}</h3>
@@ -255,15 +268,43 @@ function renderItems() {
 
 function addItem(id) {
   const m = findItem(id);
-  const l = S.cart.items.find((x) => x.id === id);
-  if (l) l.qty++; else S.cart.items.push({ id: m.id, name: m.name, price: m.price, qty: 1 });
+  const groups = typeof optionsFor === 'function' ? optionsFor(m) : [];
+  if (groups.length) return chooseOptions(m, groups);
+  pushLine(m, '');
+}
+// same item + same choices = same cart line
+function pushLine(m, opts) {
+  const key = opts ? m.id + '|' + opts : m.id;
+  const l = S.cart.items.find((x) => (x.key || x.id) === key);
+  if (l) l.qty++; else S.cart.items.push({ key, id: m.id, name: m.name, price: m.price, qty: 1, ...(opts ? { opts } : {}) });
   renderItems(); renderCart();
 }
-function changeQty(id, d) {
-  const l = S.cart.items.find((x) => x.id === id);
+function chooseOptions(m, groups) {
+  S.pick = { id: m.id, groups, sel: {} };
+  modal(`
+    <h3>${esc(m.name)}</h3>
+    <div class="hint">${rs(m.price)} · pick one of each</div>
+    ${groups.map((g, gi) => `<div class="optg"><b>${esc(g.name)}</b><div class="chips">
+      ${g.choices.map((c, ci) => `<button class="chip" data-g="${gi}" onclick="pickOpt(${gi},${ci},this)">${esc(c)}</button>`).join('')}
+    </div></div>`).join('')}
+    <button class="btn btn-primary btn-block" id="optAdd" disabled onclick="confirmOptions()">Add to order</button>
+    <button class="btn btn-ghost btn-block" onclick="closeModal()">Cancel</button>`);
+}
+function pickOpt(gi, ci, el) {
+  S.pick.sel[gi] = ci;
+  document.querySelectorAll(`.chip[data-g="${gi}"]`).forEach((b) => b.classList.toggle('on', b === el));
+  $('#optAdd').disabled = Object.keys(S.pick.sel).length < S.pick.groups.length;
+}
+function confirmOptions() {
+  const { id, groups, sel } = S.pick;
+  $('#modal-root').innerHTML = '';
+  pushLine(findItem(id), groups.map((g, gi) => g.choices[sel[gi]]).join(' · '));
+}
+function changeQty(i, d) {
+  const l = S.cart.items[i];
   if (!l) return;
   l.qty += d;
-  if (l.qty <= 0) S.cart.items = S.cart.items.filter((x) => x.id !== id);
+  if (l.qty <= 0) S.cart.items.splice(i, 1);
   renderItems(); renderCart();
 }
 
@@ -281,7 +322,7 @@ function pickTable(t) {
 
 function loadOrder(id) {
   const o = orders.find((x) => x.id === id);
-  S.cart = { orderId: o.id, type: o.type, table: o.table, items: o.items.map((l) => ({ ...l })), note: o.note || '', discount: o.discount || 0 };
+  S.cart = { orderId: o.id, type: o.type, table: o.table, items: o.items.map((l) => ({ ...l })), note: o.note || '', discount: o.discount || 0, customer: o.customer || '' };
   S.view = 'desk'; render();
 }
 
@@ -295,13 +336,13 @@ function renderCart() {
   const tables = Array.from({ length: settings.tables }, (_, i) => i + 1).map((t) => {
     const busy = openOrderForTable(t);
     const on = c.type === 'dine' && c.table === t;
-    return `<button class="tmini ${busy ? 'busy' : ''} ${on ? 'on' : ''}" onclick="pickTable(${t})"><b>${t}</b><small>${busy ? 'Busy' : 'Free'}</small></button>`;
+    return `<button class="tmini ${busy ? 'busy' : ''} ${on ? 'on' : ''}" onclick="pickTable(${t})"><b>${t}</b><small>${busy ? (busy.kitchen === 'ready' ? 'Ready ✓' : 'Busy') : 'Free'}</small></button>`;
   }).join('');
 
-  const lines = c.items.length ? c.items.map((l) => `
+  const lines = c.items.length ? c.items.map((l, i) => `
       <div class="line">
-        <div class="nm">${esc(l.name)}<small>${rs(l.price)} each</small></div>
-        <div class="qty"><button onclick="changeQty('${l.id}',-1)">−</button><span>${l.qty}</span><button onclick="changeQty('${l.id}',1)">+</button></div>
+        <div class="nm">${esc(l.name)}${l.opts ? `<small class="opt">${esc(l.opts)}</small>` : ''}<small>${rs(l.price)} each</small></div>
+        <div class="qty"><button onclick="changeQty(${i},-1)">−</button><span>${l.qty}</span><button onclick="changeQty(${i},1)">+</button></div>
         <b>${rs(l.price * l.qty)}</b>
       </div>`).join('') : '<p class="hint">Tap “Add to cart” on an item 👈</p>';
 
@@ -314,7 +355,8 @@ function renderCart() {
     </div>
     ${c.type === 'dine' ? `<div class="tables-mini">${tables}</div>` : ''}
     <div class="lines">${lines}</div>
-    <input class="input" placeholder="Note (protein, grain, sourdough/focaccia, less sugar…)" value="${esc(c.note)}" oninput="S.cart.note=this.value">
+    ${c.type === 'take' ? `<input class="input" placeholder="Customer name (to call out when ready)" value="${esc(c.customer)}" oninput="S.cart.customer=this.value">` : ''}
+    <input class="input" placeholder="Note for kitchen (less sugar, extra shot…)" value="${esc(c.note)}" oninput="S.cart.note=this.value">
     <input class="input" type="number" min="0" inputmode="numeric" placeholder="Discount ₹ (max ${settings.maxDiscountPct}%)"
       value="${c.discount || ''}" onchange="setDiscount(this.value)">
     <div class="sum"><span>Subtotal</span><span>${rs(m.subtotal)}</span></div>
@@ -353,23 +395,30 @@ function openPay() {
   showPay(o, 'cash');
 }
 
+// UPI QR with the amount filled in
+function upiQR(amount, billNo) {
+  const link = `upi://pay?pa=${encodeURIComponent(settings.upiId)}&pn=${encodeURIComponent(settings.payeeName)}&am=${(+amount).toFixed(2)}&cu=INR&tn=${encodeURIComponent('Bill ' + billNo)}`;
+  const qr = qrcode(0, 'M'); qr.addData(link); qr.make();
+  return qr.createSvgTag({ cellSize: 6, margin: 2, scalable: true });
+}
 function showPay(o, method) {
-  const upiLink = `upi://pay?pa=${encodeURIComponent(settings.upiId)}&pn=${encodeURIComponent(settings.payeeName)}&am=${o.total.toFixed(2)}&cu=INR&tn=${encodeURIComponent('Bill ' + o.no)}`;
-  let qrSvg = '';
-  if (method === 'upi') {
-    const qr = qrcode(0, 'M'); qr.addData(upiLink); qr.make();
-    qrSvg = qr.createSvgTag({ cellSize: 6, margin: 2, scalable: true });
-  }
+  const qrSvg = method === 'upi' ? upiQR(o.total, o.no) : '';
   const quick = [o.total, ...[100, 200, 500, 2000].filter((n) => n > o.total).slice(0, 3)];
   modal(`
     <h3>Settle bill #${o.no}</h3>
-    <div class="hint">${o.type === 'dine' ? 'Table ' + o.table : 'Takeaway'} · ${o.items.reduce((s, l) => s + l.qty, 0)} items</div>
+    <div class="hint">${esc(whoFor(o))} · ${o.items.reduce((s, l) => s + l.qty, 0)} items</div>
     <div class="big">${rs(o.total)}</div>
     <div class="pill-group">
       <button class="pill ${method === 'cash' ? 'on' : ''}" onclick="showPay(orders.find(x=>x.id==='${o.id}'),'cash')">💵 Cash</button>
       <button class="pill ${method === 'upi' ? 'on' : ''}" onclick="showPay(orders.find(x=>x.id==='${o.id}'),'upi')">📱 UPI</button>
+      <button class="pill ${method === 'split' ? 'on' : ''}" onclick="showPay(orders.find(x=>x.id==='${o.id}'),'split')">➗ Split</button>
     </div>
-    ${method === 'cash' ? `
+    ${method === 'split' ? `
+      <input class="input" id="scash" type="number" inputmode="numeric" placeholder="Cash part ₹" oninput="updSplit('${o.id}')">
+      <div class="change"><span>UPI part</span><span id="supi">${rs(o.total)}</span></div>
+      <div class="qr" id="sqr" hidden></div>
+      <button class="btn btn-primary btn-block" id="paybtn" disabled onclick="completePay('${o.id}','split')">Cash + UPI received ✓</button>
+    ` : method === 'cash' ? `
       <input class="input" id="recv" type="number" inputmode="numeric" placeholder="Cash received ₹" oninput="updChange(${o.total})">
       <div class="quick">${quick.map((n) => `<button onclick="$('#recv').value=${n};updChange(${o.total})">${rs(n)}</button>`).join('')}</div>
       <div class="change"><span>Change to return</span><span id="chg">₹0</span></div>
@@ -383,6 +432,16 @@ function showPay(o, method) {
     `}
     <button class="btn btn-ghost btn-block" onclick="closeModal()">Cancel</button>`);
   if (method === 'cash') $('#recv').focus();
+  if (method === 'split') $('#scash').focus();
+}
+function updSplit(id) {
+  const o = orders.find((x) => x.id === id);
+  const cash = Math.round(+$('#scash').value || 0);
+  const ok = cash > 0 && cash < o.total;
+  $('#supi').textContent = rs(Math.max(0, o.total - cash));
+  $('#paybtn').disabled = !ok;
+  $('#sqr').hidden = !ok;
+  if (ok) $('#sqr').innerHTML = upiQR(o.total - cash, o.no);
 }
 
 function updChange(total) {
@@ -396,6 +455,7 @@ function completePay(id, method) {
   const received = method === 'cash' ? +$('#recv').value : o.total;
   o.status = 'paid';
   o.payment = { method, received, change: received - o.total, paidAt: new Date().toISOString(), by: S.user.name };
+  if (method === 'split') { const cash = Math.round(+$('#scash').value); Object.assign(o.payment, { cash, upi: o.total - cash }); }
   saveOrders();
   S.cart = newCart();
   modal(`
@@ -410,7 +470,7 @@ function completePay(id, method) {
 /* ---------- PRINTING (works with any printer the tablet/laptop can see,
    incl. 80mm thermal printers via the system print dialog) ---------- */
 function receiptRows(items) {
-  return items.map((l) => `<tr><td>${esc(l.name)}<br>${l.qty} × ${l.price}</td><td class="r">${(l.qty * l.price).toFixed(2)}</td></tr>`).join('');
+  return items.map((l) => `<tr><td>${esc(lineLabel(l))}<br>${l.qty} × ${l.price}</td><td class="r">${(l.qty * l.price).toFixed(2)}</td></tr>`).join('');
 }
 function printBill(id) {
   const o = orders.find((x) => x.id === id);
@@ -418,7 +478,7 @@ function printBill(id) {
   $('#print-area').innerHTML = `<div class="receipt">
     <div class="c"><b style="font-size:15px">${esc(settings.cafeName)}</b><br>${esc(settings.address)}${settings.gstin ? '<br>GSTIN: ' + esc(settings.gstin) : ''}</div><hr>
     Bill #${o.no} &nbsp; ${d.toLocaleDateString('en-IN')} ${timeStr(d)}<br>
-    ${o.type === 'dine' ? 'Table ' + o.table : 'Takeaway'} · ${esc(o.staffName)}<hr>
+    ${esc(whoFor(o))} · ${esc(o.staffName)}<hr>
     <table>${receiptRows(o.items)}</table><hr>
     <table>
       <tr><td>Subtotal</td><td class="r">${o.subtotal.toFixed(2)}</td></tr>
@@ -426,17 +486,81 @@ function printBill(id) {
       <tr><td>CGST ${o.gstPct / 2}%</td><td class="r">${(o.gst / 2).toFixed(2)}</td></tr>
       <tr><td>SGST ${o.gstPct / 2}%</td><td class="r">${(o.gst / 2).toFixed(2)}</td></tr>
       <tr><td><b>TOTAL</b></td><td class="r"><b>₹${o.total}</b></td></tr>
-      ${o.payment ? `<tr><td>Paid (${o.payment.method.toUpperCase()})</td><td class="r">${o.payment.received}</td></tr>` : ''}
+      ${o.payment?.method === 'split'
+        ? `<tr><td>Paid cash</td><td class="r">${o.payment.cash}</td></tr><tr><td>Paid UPI</td><td class="r">${o.payment.upi}</td></tr>`
+        : o.payment ? `<tr><td>Paid (${o.payment.method.toUpperCase()})</td><td class="r">${o.payment.received}</td></tr>` : ''}
     </table><hr><div class="c">Thank you! Visit again ☕</div></div>`;
   window.print();
 }
 function printKOT(o) {
   if (!settings.printKOT) return; // owner turns this on in Settings
   $('#print-area').innerHTML = `<div class="receipt"><div class="c"><b>KOT</b> · Bill #${o.no}</div><hr>
-    ${o.type === 'dine' ? 'Table ' + o.table : 'TAKEAWAY'} · ${timeStr(o.updatedAt)}<hr>
-    ${o.items.map((l) => `<b>${l.qty} ×</b> ${esc(l.name)}`).join('<br>')}
+    ${esc(whoFor(o)).toUpperCase()} · ${timeStr(o.updatedAt)}<hr>
+    ${o.items.map((l) => `<b>${l.qty} ×</b> ${esc(lineLabel(l))}`).join('<br>')}
     ${o.note ? `<hr>Note: ${esc(o.note)}` : ''}</div>`;
   window.print();
+}
+
+/* ---------- KITCHEN SCREEN ----------
+   Put a tablet in the kitchen, sign in as staff and open "Kitchen".
+   New orders appear here (live with cloud sync) with a beep. */
+function kitchenTag(o) {
+  if (!o.kitchen || o.kitchen === 'done' || o.status === 'cancelled' || o.status === 'refunded') return '';
+  return o.kitchen === 'ready' ? '<span class="ktag ready">Ready ✓</span>' : '<span class="ktag">Preparing</span>';
+}
+function kitchenOrders() {
+  return orders.filter((o) => o.kitchen && o.kitchen !== 'done' && o.status !== 'cancelled' && o.status !== 'refunded' && dayKey(o.createdAt) === dayKey())
+    .sort((a, b) => (a.kitchenAt || a.createdAt).localeCompare(b.kitchenAt || b.createdAt));
+}
+function renderKitchen() {
+  const list = kitchenOrders();
+  const fresh = list.filter((o) => o.kitchen === 'new').map((o) => o.id + o.kitchenAt);
+  if (S.kSeen && fresh.some((k) => !S.kSeen.has(k))) beep();
+  S.kSeen = new Set(fresh);
+  const mins = (o) => Math.floor((Date.now() - new Date(o.kitchenAt || o.createdAt)) / 60000);
+  $('#main').innerHTML = `<div class="page">
+    <h2>Kitchen <span class="hint">${list.filter((o) => o.kitchen === 'new').length} to make · ${list.filter((o) => o.kitchen === 'ready').length} ready</span></h2>
+    <div class="kgrid">${list.map((o) => `
+      <div class="kcard ${o.kitchen} ${o.kitchen === 'new' && mins(o) >= 15 ? 'late' : ''}">
+        <div class="khead"><b>${esc(whoFor(o))}</b><span>#${o.no} · ${mins(o)} min</span></div>
+        <ul>${o.items.map((l) => `<li><b>${l.qty}×</b> ${esc(l.name)}${l.opts ? `<small>${esc(l.opts)}</small>` : ''}</li>`).join('')}</ul>
+        ${o.note ? `<div class="knote">📝 ${esc(o.note)}</div>` : ''}
+        ${o.kitchen === 'new'
+          ? `<button class="btn btn-primary btn-block" onclick="setKitchen('${o.id}','ready')">✅ Ready</button>`
+          : `<button class="btn btn-soft btn-block" onclick="setKitchen('${o.id}','done')">Served / picked up</button>`}
+      </div>`).join('') || '<div class="empty">No orders waiting 🎉</div>'}</div></div>`;
+}
+function setKitchen(id, st) {
+  const o = orders.find((x) => x.id === id);
+  o.kitchen = st; if (st === 'ready') o.readyAt = new Date().toISOString();
+  saveOrders(); renderKitchen();
+}
+let audioCtx;
+function beep() {
+  try {
+    audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+    [0, 0.25].forEach((t) => {
+      const osc = audioCtx.createOscillator(), g = audioCtx.createGain();
+      osc.frequency.value = 880; g.gain.value = 0.15;
+      osc.connect(g); g.connect(audioCtx.destination);
+      osc.start(audioCtx.currentTime + t); osc.stop(audioCtx.currentTime + t + 0.15);
+    });
+  } catch (e) { /* no sound available */ }
+}
+// keep kitchen timers fresh
+setInterval(() => {
+  const a = document.activeElement;
+  if (S.user && S.view === 'kitchen' && !(a && /INPUT|TEXTAREA|SELECT/.test(a.tagName)) && !$('#modal-root .overlay')) renderKitchen();
+}, 30000);
+// called by sync when orders arrive from other devices: tell the counter what's ready
+function onOrdersSynced() {
+  if (!S.user || S.user.role !== 'staff' || S.view === 'kitchen') return;
+  S.readySeen = S.readySeen || new Set();
+  orders.filter((o) => o.kitchen === 'ready' && dayKey(o.createdAt) === dayKey()).forEach((o) => {
+    if (S.readySeen.has(o.id)) return;
+    S.readySeen.add(o.id);
+    toast(`🔔 ${whoFor(o)} is ready to serve (#${o.no})`);
+  });
 }
 
 /* ---------- TABLES PAGE ---------- */
@@ -446,7 +570,7 @@ function renderTables() {
     return `<div class="tcard ${o ? 'busy' : ''}">
       <div class="num">${t}</div>
       <div class="st">${o ? 'OCCUPIED' : 'AVAILABLE'}</div>
-      <div class="amt">${o ? `Bill #${o.no} · ${rs(o.total)} · since ${timeStr(o.createdAt)}` : ''}</div>
+      <div class="amt">${o ? `Bill #${o.no} · ${rs(o.total)} · since ${timeStr(o.createdAt)} ${kitchenTag(o)}` : ''}</div>
       ${o
         ? `<button class="btn btn-soft" onclick="loadOrder('${o.id}')">Open order</button>
            <button class="btn btn-primary" onclick="showPay(orders.find(x=>x.id==='${o.id}'),'cash')">Settle bill</button>`
@@ -464,8 +588,8 @@ function renderMine() {
   const rows = mine.map((o) => `
     <div class="orow">
       <div class="no">#${o.no}</div>
-      <div><b>${o.type === 'dine' ? 'Table ' + o.table : 'Takeaway'}</b> · ${rs(o.total)}
-        <div class="meta">${timeStr(o.createdAt)} · ${o.items.map((l) => l.qty + '× ' + esc(l.name)).join(', ')}</div></div>
+      <div><b>${esc(whoFor(o))}</b> · ${rs(o.total)} ${kitchenTag(o)}
+        <div class="meta">${timeStr(o.createdAt)} · ${esc(itemsText(o))}</div></div>
       <span class="status ${o.status}">${o.status === 'paid' ? 'PAID · ' + o.payment.method.toUpperCase() : o.status.toUpperCase()}</span>
       ${o.status === 'open' ? `<button class="btn btn-soft" onclick="loadOrder('${o.id}')">Open</button>` : ''}
       ${o.status === 'paid' ? `<button class="btn btn-ghost" onclick="printBill('${o.id}')">Reprint</button>` : ''}

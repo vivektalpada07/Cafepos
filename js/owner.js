@@ -29,10 +29,11 @@ function stats(range = O.range) {
   const discounts = sum(paid, (o) => o.discount);
   const net = gross - discounts;
   const tax = sum(paid, (o) => o.gst);
-  const cash = sum(paid.filter((o) => o.payment.method === 'cash'), (o) => o.total);
-  const upi = sum(paid.filter((o) => o.payment.method === 'upi'), (o) => o.total);
+  const cash = sum(paid, payCash);   // split payments count in both
+  const upi = sum(paid, payUpi);
+  const refundAmt = sum(voided.filter((o) => o.status === 'refunded'), (o) => o.total);
   const exp = sum(expenses.filter((e) => inRange(e.date + 'T12:00:00', range)), (e) => e.amount);
-  return { paid, voided, gross, discounts, net, tax, cash, upi, exp, result: net - exp };
+  return { paid, voided, refundAmt, gross, discounts, net, tax, cash, upi, exp, result: net - exp };
 }
 
 /* ================================================================
@@ -91,7 +92,8 @@ function ownerDash() {
 
   $('#main').innerHTML = `
     ${warn}
-    ${rangePills('ownerDash')}
+    <div class="dashbar">${rangePills('ownerDash')}
+      <button class="btn btn-soft" onclick="printDaySummary()">🖨️ Print today's summary</button></div>
     <div class="kpis">
       ${kpi('Gross sales', rs(s.gross))}
       ${kpi('Discounts', rs(s.discounts))}
@@ -136,6 +138,40 @@ function bars(data) {
     </div>`).join('')}</div>`;
 }
 
+/* ---------- end-of-day summary (prints on the receipt printer) ---------- */
+function printDaySummary() {
+  const s = stats('today');
+  const map = {};
+  s.paid.forEach((o) => o.items.forEach((l) => { map[l.name] = (map[l.name] || 0) + l.qty; }));
+  const top = Object.entries(map).sort((a, b) => b[1] - a[1]).slice(0, 8);
+  const row = (k, v) => `<tr><td>${k}</td><td class="r">${v}</td></tr>`;
+  const n = (v) => (+v).toFixed(2);
+  $('#print-area').innerHTML = `<div class="receipt">
+    <div class="c"><b style="font-size:15px">${esc(settings.cafeName)}</b><br>DAY SUMMARY<br>${new Date().toLocaleDateString('en-IN')} · printed ${timeStr(new Date())}</div><hr>
+    <table>
+      ${row('Bills paid', s.paid.length)}
+      ${row('Gross sales', n(s.gross))}
+      ${row('Discounts', '-' + n(s.discounts))}
+      ${row('<b>Net sales</b>', '<b>' + n(s.net) + '</b>')}
+      ${row('CGST', n(s.tax / 2))}${row('SGST', n(s.tax / 2))}
+    </table><hr>
+    <table>
+      ${row('<b>Cash in drawer</b>', '<b>' + n(s.cash) + '</b>')}
+      ${row('UPI received', n(s.upi))}
+      ${row('Total collected', n(s.cash + s.upi))}
+    </table><hr>
+    <table>
+      ${row('Refunds', s.voided.filter((o) => o.status === 'refunded').length + ' · ' + n(s.refundAmt))}
+      ${row('Cancelled', s.voided.filter((o) => o.status === 'cancelled').length)}
+      ${row('Expenses', n(s.exp))}
+      ${row('Est. operating result', n(s.result))}
+    </table><hr>
+    <b>Top items</b>
+    <table>${top.map(([k, v]) => row(esc(k), v)).join('') || row('No sales', '')}</table>
+    <hr><div class="c">Count the cash drawer and match it with "Cash in drawer".</div></div>`;
+  window.print();
+}
+
 /* ---------- backup ---------- */
 function download(name, text, type) {
   const a = document.createElement('a');
@@ -144,12 +180,12 @@ function download(name, text, type) {
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 }
 function exportCSV() {
-  const rows = [['Bill', 'Date', 'Time', 'Type', 'Table', 'Staff', 'Items', 'Subtotal', 'Discount', 'GST', 'Total', 'Status', 'Payment', 'Note/Reason']];
+  const rows = [['Bill', 'Date', 'Time', 'Type', 'Table', 'Customer', 'Staff', 'Items', 'Subtotal', 'Discount', 'GST', 'Total', 'Status', 'Payment', 'Cash', 'UPI', 'Note/Reason']];
   orders.filter((o) => inRange(o.createdAt)).forEach((o) => {
     const d = new Date(saleDate(o));
-    rows.push([o.no, dayKey(d), timeStr(d), o.type === 'dine' ? 'Dine-in' : 'Takeaway', o.table || '', o.staffName,
-      o.items.map((l) => `${l.qty}x ${l.name}`).join('; '), o.subtotal, o.discount, o.gst.toFixed(2), o.total,
-      o.status, o.payment?.method || '', o.voidReason || o.note || '']);
+    rows.push([o.no, dayKey(d), timeStr(d), o.type === 'dine' ? 'Dine-in' : 'Takeaway', o.table || '', o.customer || '', o.staffName,
+      o.items.map((l) => `${l.qty}x ${lineLabel(l)}`).join('; '), o.subtotal, o.discount, o.gst.toFixed(2), o.total,
+      o.status, o.payment?.method || '', o.status === 'paid' ? payCash(o) : '', o.status === 'paid' ? payUpi(o) : '', o.voidReason || o.note || '']);
   });
   const csv = rows.map((r) => r.map((c) => `"${String(c).replace(/"/g, '""')}"`).join(',')).join('\n');
   download(`sales-${O.range}-${dayKey()}.csv`, '﻿' + csv, 'text/csv');
@@ -186,7 +222,7 @@ function ownerOrders() {
   const q = O.oq.trim().toLowerCase();
   const list = orders.filter((o) => inRange(o.createdAt))
     .filter((o) => O.ostatus === 'all' || o.status === O.ostatus)
-    .filter((o) => !q || String(o.no) === q || o.staffName.toLowerCase().includes(q) || o.items.some((l) => l.name.toLowerCase().includes(q)))
+    .filter((o) => !q || String(o.no).toLowerCase() === q || o.staffName.toLowerCase().includes(q) || (o.customer || '').toLowerCase().includes(q) || o.items.some((l) => l.name.toLowerCase().includes(q)))
     .slice().reverse();
   const st = (v, l) => `<option value="${v}" ${O.ostatus === v ? 'selected' : ''}>${l}</option>`;
   $('#main').innerHTML = `
@@ -201,8 +237,8 @@ function ownerOrders() {
     <div class="olist">${list.map((o) => `
       <div class="orow">
         <div class="no">#${o.no}</div>
-        <div><b>${o.type === 'dine' ? 'Table ' + o.table : 'Takeaway'}</b> · ${rs(o.total)} · ${esc(o.staffName)}
-          <div class="meta">${new Date(o.createdAt).toLocaleDateString('en-IN')} ${timeStr(o.createdAt)} · ${o.items.map((l) => l.qty + '× ' + esc(l.name)).join(', ')}
+        <div><b>${esc(whoFor(o))}</b> · ${rs(o.total)} · ${esc(o.staffName)}${o.payment?.method === 'split' ? ` · cash ${rs(o.payment.cash)} + UPI ${rs(o.payment.upi)}` : ''}
+          <div class="meta">${new Date(o.createdAt).toLocaleDateString('en-IN')} ${timeStr(o.createdAt)} · ${esc(itemsText(o))}
           ${o.voidReason ? `<br>Reason: ${esc(o.voidReason)}` : ''}</div></div>
         <span class="status ${o.status}">${o.status.toUpperCase()}${o.payment ? ' · ' + o.payment.method.toUpperCase() : ''}</span>
         <div class="acts">

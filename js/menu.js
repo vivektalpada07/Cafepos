@@ -119,3 +119,16 @@ const DEFAULT_MENU = [
   { id: 'st4', cat: 'sweet', name: 'Chocolate Waffle Sundae',   price: 229, emoji: '🍨', desc: 'Vanilla ice cream + choc sauce' },
   { id: 'st5', cat: 'sweet', name: 'Biscoff Nutella Croissant', price: 299, emoji: '🥐', desc: 'Nutella + Biscoff + crushed biscuit' },
 ].map((m) => ({ img: '', ...m }));
+
+/* ================================================================
+   CHOICES — when staff add one of these items, a pop-up asks for the
+   choice first (it shows on the bill and the kitchen screen).
+   cats:   which categories it applies to
+   idEnds: optional — only items whose id ends with this (e.g. bowls)
+================================================================ */
+const ITEM_OPTIONS = [
+  { cats: ['meals'], name: 'Protein', choices: ['Grilled tofu (vegan)', 'Lentil falafel (vegan)', 'Spicy paneer', 'Herb paneer'] },
+  { cats: ['meals'], idEnds: '-bowl', name: 'Grain', choices: ['Quinoa', 'Pasta', 'Brown rice', 'Rice'] },
+  { cats: ['toast'], name: 'Bread', choices: ['Sourdough', 'Focaccia'] },
+];
+const optionsFor = (m) => ITEM_OPTIONS.filter((g) => g.cats.includes(m.cat) && (!g.idEnds || m.id.endsWith(g.idEnds)));

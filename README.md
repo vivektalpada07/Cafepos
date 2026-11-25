@@ -47,3 +47,16 @@ Passwords are only a light lock for staff, not bank-level security.
 
 The top bar shows ☁️ Synced / ⏳ Uploading / ⚠️ Offline. Orders still work offline and upload later.
 Each device keeps the last ~120 days of orders; the cloud keeps everything.
+
+## Daily-use features
+- **Choices pop-up**: Healthy Meals ask for protein (+ grain for bowls); Open Toasts ask sourdough/focaccia.
+  Edit the choices in `ITEM_OPTIONS` at the bottom of `js/menu.js`.
+- **Kitchen screen**: put a tablet in the kitchen, sign in as staff, tap **Kitchen**. New orders appear live
+  with a beep and a timer (red after 15 min). Cook taps **Ready** → the counter gets a "ready to serve" alert.
+- **Split payment**: part cash, part UPI (QR shows the UPI part).
+- **Takeaway customer name** to call out when ready.
+- **Owner → Dashboard → Print today's summary**: end-of-day report for the receipt printer (cash in drawer, UPI, GST, top items).
+
+## Supabase keep-alive
+`.github/workflows/keep-supabase-awake.yml` pings Supabase every 3 days so the free project doesn't pause.
+Check it under GitHub → Actions. Run it by hand there with "Run workflow".
