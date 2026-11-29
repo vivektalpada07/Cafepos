@@ -1,7 +1,7 @@
 // Offline support: caches the app so it keeps working if the cafe Wi-Fi drops.
 // Bump the version when you change files so tablets pick up the new version.
-const CACHE = 'cafe-pos-v6';
-const FILES = ['./', './index.html', './css/style.css', './js/app.js', './js/menu.js', './js/owner.js', './js/sync.js', './js/config.js', './js/supabase.js', './js/qrcode.js',
+const CACHE = 'cafe-pos-v7';
+const FILES = ['./', './index.html', './css/style.css', './js/app.js', './js/menu.js', './js/owner.js', './js/printer.js', './js/sync.js', './js/config.js', './js/supabase.js', './js/qrcode.js',
   './manifest.webmanifest', './images/icon-192.png', './images/icon-512.png'];
 
 self.addEventListener('install', (e) => {

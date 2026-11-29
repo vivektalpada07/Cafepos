@@ -272,7 +272,8 @@ const Sync = (() => {
       btn.disabled = false; btn.textContent = 'Sign in';
       return (err.textContent = 'Signed in, but loading data failed: ' + (e.message || e));
     }
-    S.user = { role: 'owner', id: 'owner', name: 'Owner' };
+    const a = admins()[0];
+    S.user = { role: 'owner', id: a.id, name: a.name };
     sessionStorage.setItem('cv_user', JSON.stringify(S.user));
     S.view = 'desk'; O.view = 'settings';
     render();

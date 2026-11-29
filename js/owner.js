@@ -46,11 +46,13 @@ function renderOwner() {
       <div class="brand">${logoHTML()} <i style="color:var(--muted);font-size:20px">owner panel</i></div>
       ${nav('dash', '📊 Dashboard')}${nav('orders', '🧾 Orders')}${nav('exp', '💸 Expenses')}${nav('menu', '🍽️ Menu')}${nav('settings', '⚙️ Settings')}
       <span id="syncBadge" class="sync"></span>
-      <span class="who">Owner</span>
+      <button class="nav pbtn" title="Printer" onclick="Printer.open()">🖨️</button>
+      <span class="who">${esc(S.user.name)}</span>
       <button class="btn btn-ghost" style="padding:8px 14px" onclick="logout()">Sign out</button>
     </header>
     <main id="main" class="page"></main>`;
   Sync.badge();
+  Printer.dot();
   ({ dash: ownerDash, orders: ownerOrders, exp: ownerExpenses, menu: ownerMenu, settings: ownerSettings })[O.view]();
 }
 
@@ -87,7 +89,7 @@ function ownerDash() {
   const top = Object.values(map).sort((a, b) => b.qty - a.qty).slice(0, 8);
   const topMax = top[0]?.qty || 1;
 
-  const warn = settings.ownerPass === '1234' || staffList.some((x) => x.pass === '1234')
+  const warn = admins().some((a) => a.pass === '1234') || staffList.some((x) => x.pass === '1234')
     ? `<div class="warn">⚠️ You're still using the default password <b>1234</b>. Change it in <a href="#" onclick="O.view='settings';renderOwner();return false">Settings</a>.</div>` : '';
 
   $('#main').innerHTML = `
@@ -144,32 +146,21 @@ function printDaySummary() {
   const map = {};
   s.paid.forEach((o) => o.items.forEach((l) => { map[l.name] = (map[l.name] || 0) + l.qty; }));
   const top = Object.entries(map).sort((a, b) => b[1] - a[1]).slice(0, 8);
-  const row = (k, v) => `<tr><td>${k}</td><td class="r">${v}</td></tr>`;
   const n = (v) => (+v).toFixed(2);
-  $('#print-area').innerHTML = `<div class="receipt">
-    <div class="c"><b style="font-size:15px">${esc(settings.cafeName)}</b><br>DAY SUMMARY<br>${new Date().toLocaleDateString('en-IN')} · printed ${timeStr(new Date())}</div><hr>
-    <table>
-      ${row('Bills paid', s.paid.length)}
-      ${row('Gross sales', n(s.gross))}
-      ${row('Discounts', '-' + n(s.discounts))}
-      ${row('<b>Net sales</b>', '<b>' + n(s.net) + '</b>')}
-      ${row('CGST', n(s.tax / 2))}${row('SGST', n(s.tax / 2))}
-    </table><hr>
-    <table>
-      ${row('<b>Cash in drawer</b>', '<b>' + n(s.cash) + '</b>')}
-      ${row('UPI received', n(s.upi))}
-      ${row('Total collected', n(s.cash + s.upi))}
-    </table><hr>
-    <table>
-      ${row('Refunds', s.voided.filter((o) => o.status === 'refunded').length + ' · ' + n(s.refundAmt))}
-      ${row('Cancelled', s.voided.filter((o) => o.status === 'cancelled').length)}
-      ${row('Expenses', n(s.exp))}
-      ${row('Est. operating result', n(s.result))}
-    </table><hr>
-    <b>Top items</b>
-    <table>${top.map(([k, v]) => row(esc(k), v)).join('') || row('No sales', '')}</table>
-    <hr><div class="c">Count the cash drawer and match it with "Cash in drawer".</div></div>`;
-  window.print();
+  Printer.print([[
+    { c: settings.cafeName, big: true }, { c: 'DAY SUMMARY', bold: true },
+    { c: new Date().toLocaleDateString('en-IN') + ' - printed ' + timeStr(new Date()) }, '-',
+    { k: 'Bills paid', v: String(s.paid.length) }, { k: 'Gross sales', v: n(s.gross) },
+    { k: 'Discounts', v: '-' + n(s.discounts) }, { k: 'Net sales', v: n(s.net), bold: true },
+    { k: 'CGST', v: n(s.tax / 2) }, { k: 'SGST', v: n(s.tax / 2) }, '-',
+    { k: 'Cash in drawer', v: n(s.cash), bold: true }, { k: 'UPI received', v: n(s.upi) },
+    { k: 'Total collected', v: n(s.cash + s.upi) }, '-',
+    { k: 'Refunds', v: s.voided.filter((o) => o.status === 'refunded').length + ' - ' + n(s.refundAmt) },
+    { k: 'Cancelled', v: String(s.voided.filter((o) => o.status === 'cancelled').length) },
+    { k: 'Expenses', v: n(s.exp) }, { k: 'Est. operating result', v: n(s.result) }, '-',
+    { l: 'Top items', bold: true }, ...(top.length ? top.map(([k, v]) => ({ k, v: String(v) })) : [{ l: 'No sales' }]), '-',
+    { c: 'Count the cash drawer and match it with "Cash in drawer".' },
+  ]]);
 }
 
 /* ---------- backup ---------- */
@@ -254,7 +245,7 @@ function voidOrder(id, status) {
   const word = status === 'refunded' ? 'Refund' : 'Cancel';
   const reason = prompt(`${word} bill #${o.no} (${rs(o.total)})?\nType a reason (required):`);
   if (!reason || !reason.trim()) return;
-  o.status = status; o.voidReason = reason.trim(); o.updatedAt = new Date().toISOString();
+  o.status = status; o.voidReason = reason.trim() + ' — ' + S.user.name; o.updatedAt = new Date().toISOString();
   saveOrders(); toast(`Bill #${o.no} ${status}`); ownerOrders();
 }
 
@@ -394,14 +385,24 @@ function ownerSettings() {
         ${f('sGst', 'GST % (confirm with your CA)', settings.gstPct, 'number', 'min="0" max="28" step="0.5"')}
         ${f('sTables', 'Number of tables', settings.tables, 'number', 'min="1" max="40"')}
         ${f('sDisc', 'Max discount %', settings.maxDiscountPct, 'number', 'min="0" max="100"')}
-        <label class="fl row"><input type="checkbox" id="sKot" ${settings.printKOT ? 'checked' : ''}> Print kitchen slip (KOT) on “Send to kitchen”</label>
-        ${f('sPass', 'New owner password (digits, blank = keep)', '', 'password', 'inputmode="numeric" autocomplete="new-password"')}
+        <p class="hint">🖨️ Printer settings are per device — tap the printer button in the top bar.</p>
         <button class="btn btn-primary btn-block">Save</button>
         <p class="hint">Last backup: ${last ? new Date(last).toLocaleString('en-IN') : 'never'}</p>
       </form>
       <div class="panel">
         <h3>Cloud</h3>
         ${Sync.settingsHTML()}
+        <h3 style="margin-top:8px">Admin accounts <span class="hint">(owner panel)</span></h3>
+        <p class="hint">Each admin signs in on the Owner tab with their own password.</p>
+        <div class="elist">${admins().map((a) => `
+          <div class="erow"><div><b>${esc(a.name)}</b>${a.id === S.user.id ? ' <span class="tag">you</span>' : ''}${a.pass === '1234' ? ' <span class="ktag">default password!</span>' : ''}</div>
+            <div><button class="btn btn-ghost" onclick="resetAdminPass('${esc(a.id)}')">Change password</button>
+            <button class="btn btn-ghost danger" onclick="delAdmin('${esc(a.id)}')">Remove</button></div></div>`).join('')}</div>
+        <form onsubmit="event.preventDefault();addAdmin()" style="display:flex;flex-direction:column;gap:10px;margin-top:4px">
+          <input class="input" id="aname" placeholder="Admin name">
+          <input class="input" id="apass" type="password" placeholder="Password (min 4 characters)" autocomplete="new-password">
+          <button class="btn btn-primary btn-block">Add admin</button>
+        </form>
         <h3 style="margin-top:8px">Staff accounts</h3>
         ${staffList.some((x) => x.pass === '1234') ? '<p class="hint">Someone still uses password 1234 — remove the default Staff 101 and add your real staff.</p>' : ''}
         <div class="elist">${staffList.map((x) => `
@@ -419,18 +420,46 @@ function ownerSettings() {
 }
 
 function saveSettings() {
-  const pass = $('#sPass').value.trim();
-  if (pass && pass.length < 4) return toast('Password must be at least 4 characters');
   const upi = $('#sUpi').value.trim();
   if (!/^[\w.\-]+@[\w.\-]+$/.test(upi)) return toast('UPI ID looks wrong — it should be like name@bank');
   Object.assign(settings, {
     cafeName: $('#sName').value.trim() || 'Cafe', address: $('#sAddr').value.trim(), gstin: $('#sGstin').value.trim().toUpperCase(),
     upiId: upi, payeeName: $('#sPayee').value.trim() || 'Cafe',
     gstPct: Math.max(0, +$('#sGst').value || 0), tables: Math.min(40, Math.max(1, +$('#sTables').value || 1)),
-    maxDiscountPct: Math.min(100, Math.max(0, +$('#sDisc').value || 0)), printKOT: $('#sKot').checked,
+    maxDiscountPct: Math.min(100, Math.max(0, +$('#sDisc').value || 0)),
   });
-  if (pass) settings.ownerPass = pass;
   DB.set('settings', settings); toast('Settings saved'); renderOwner();
+}
+
+/* ---------- admins (owner-panel logins) ---------- */
+function saveAdmins(list) { settings.admins = list; DB.set('settings', settings); }
+function adminPassOk(pass, exceptId) {
+  if (pass.length < 4) { toast('Password must be at least 4 characters'); return false; }
+  if (admins().some((a) => a.pass === pass && a.id !== exceptId)) { toast('Another admin already uses that password — pick a different one'); return false; }
+  return true;
+}
+function addAdmin() {
+  const name = $('#aname').value.trim(), pass = $('#apass').value.trim();
+  if (!name) return toast('Enter the admin name');
+  if (!adminPassOk(pass)) return;
+  saveAdmins([...admins(), { id: 'a' + Date.now(), name, pass }]);
+  toast(name + ' added as admin'); ownerSettings();
+}
+function delAdmin(id) {
+  const list = admins();
+  if (list.length === 1) return toast('Keep at least one admin');
+  const a = list.find((x) => x.id === id);
+  if (!confirm(`Remove admin "${a.name}"?${id === S.user.id ? ' You will be signed out.' : ''}`)) return;
+  saveAdmins(list.filter((x) => x.id !== id));
+  if (id === S.user.id) return logout();
+  ownerSettings();
+}
+function resetAdminPass(id) {
+  const list = admins(), a = list.find((x) => x.id === id);
+  const p = (prompt(`New password for ${a.name} (min 4 characters):`) || '').trim();
+  if (!p || !adminPassOk(p, id)) return;
+  saveAdmins(list.map((x) => (x.id === id ? { ...x, pass: p } : x)));
+  toast('Password updated'); ownerSettings();
 }
 
 function addStaff() {

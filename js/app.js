@@ -26,8 +26,8 @@ const DEFAULT_SETTINGS = {
   gstPct: 5,                     // confirm with your CA
   tables: 8,
   maxDiscountPct: 20,
-  ownerPass: '1234',
-  printKOT: false,               // print a kitchen slip on "Send to kitchen"
+  ownerPass: '1234',            // old single owner password (kept for upgrading to admins)
+  admins: null,                 // [{ id, name, pass }] — owner-panel logins
 };
 
 let settings = { ...DEFAULT_SETTINGS, ...DB.get('settings', {}) };
@@ -36,6 +36,12 @@ let orders = DB.get('orders', []);
 let menu = DB.get('menu', null) || DEFAULT_MENU.map((m) => ({ ...m }));
 
 const saveOrders = () => DB.set('orders', orders);
+// Owner-panel accounts. Older data had one ownerPass — that becomes the first admin "Owner".
+function admins() {
+  return Array.isArray(settings.admins) && settings.admins.length
+    ? settings.admins
+    : [{ id: 'a1', name: 'Owner', pass: settings.ownerPass || '1234' }];
+}
 
 // When the developer raises MENU_VERSION in menu.js, switch every device to the new menu.
 // Owner's photos and "Sold out" switches are kept for items with the same id.
@@ -78,7 +84,9 @@ const findItem = (id) => menu.find((m) => m.id === id);
 // "Mexican Fiesta Bowl (Herb paneer · Quinoa)" — used on bills, kitchen, lists
 const lineLabel = (l) => (l.opts ? `${l.name} (${l.opts})` : l.name);
 const itemsText = (o) => o.items.map((l) => l.qty + '× ' + lineLabel(l)).join(', ');
-const whoFor = (o) => (o.type === 'dine' ? 'Table ' + o.table : 'Takeaway' + (o.customer ? ' · ' + o.customer : ''));
+const whoFor = (o) => o.type === 'take'
+  ? 'Takeaway' + (o.customer ? ' · ' + o.customer : '')
+  : [o.table ? 'Table ' + o.table : '', o.customer].filter(Boolean).join(' · ') || 'Dine-in';
 // money split for cash / UPI / split payments
 const payCash = (o) => (!o.payment ? 0 : o.payment.method === 'cash' ? o.total : o.payment.method === 'split' ? o.payment.cash : 0);
 const payUpi = (o) => (!o.payment ? 0 : o.payment.method === 'upi' ? o.total : o.payment.method === 'split' ? o.payment.upi : 0);
@@ -145,7 +153,7 @@ function saveCartAsOrder() {
   if (!o.items || JSON.stringify(o.items) !== JSON.stringify(items)) { o.kitchen = 'new'; o.kitchenAt = now; }
   Object.assign(o, {
     updatedAt: now, type: c.type, table: c.type === 'dine' ? c.table : null,
-    customer: c.type === 'take' ? (c.customer || '').trim() : '',
+    customer: (c.customer || '').trim(),
     items, note: c.note,
     subtotal: m.subtotal, discount: m.discount, gstPct: m.gstPct, gst: m.gst, total: m.total,
   });
@@ -165,11 +173,13 @@ function render() {
       <div class="brand">${logoHTML()}</div>
       ${nav('desk', '🧾 Order desk')}${nav('tables', '🪑 Tables')}${nav('kitchen', '👨‍🍳 Kitchen')}${nav('mine', '📋 My orders')}
       <span id="syncBadge" class="sync"></span>
+      <button class="nav pbtn" title="Printer" onclick="Printer.open()">🖨️</button>
       <span class="who">${esc(S.user.name)}</span>
       <button class="btn btn-ghost" style="padding:8px 14px" onclick="logout()">Sign out</button>
     </header>
     <main id="main"></main>`;
   if (typeof Sync !== 'undefined') Sync.badge();
+  Printer.dot();
   ({ desk: renderDesk, tables: renderTables, kitchen: renderKitchen, mine: renderMine })[S.view]();
 }
 function go(v) { S.view = v; render(); }
@@ -208,8 +218,9 @@ function renderLogin() {
 function login() {
   const pass = $('#lpass').value.trim();
   if (S.loginRole === 'owner') {
-    if (pass !== settings.ownerPass) return ($('#lerr').textContent = 'Wrong password');
-    S.user = { role: 'owner', id: 'owner', name: 'Owner' };
+    const a = admins().find((x) => x.pass === pass);
+    if (!a) return ($('#lerr').textContent = 'Wrong password');
+    S.user = { role: 'owner', id: a.id, name: a.name };
     if (typeof O !== 'undefined') O.view = 'dash';
   } else {
     const id = $('#lid').value.trim();
@@ -260,7 +271,7 @@ function renderItems() {
       <div class="ph">${photo(m)}</div>
       <h3>${esc(m.name)}${inCart ? `<span class="qtybadge">×${inCart.qty}</span>` : ''}</h3>
       ${m.desc ? `<p class="desc">${esc(m.desc)}</p>` : ''}
-      <div class="row"><span class="price">${rs(m.price)}</span>
+      <div class="row"><span class="price">${m.price2 ? `${rs(m.price)}<small> / ${rs(m.price2)}</small>` : rs(m.price)}</span>
         <button class="add" onclick="addItem('${m.id}')">Add to cart</button></div>
     </div>`;
   }).join('') : '<div class="empty">No items found</div>';
@@ -273,19 +284,20 @@ function addItem(id) {
   pushLine(m, '');
 }
 // same item + same choices = same cart line
-function pushLine(m, opts) {
+const choiceLabel = (c) => (typeof c === 'string' ? c : c.label);
+function pushLine(m, opts, price = m.price) {
   const key = opts ? m.id + '|' + opts : m.id;
   const l = S.cart.items.find((x) => (x.key || x.id) === key);
-  if (l) l.qty++; else S.cart.items.push({ key, id: m.id, name: m.name, price: m.price, qty: 1, ...(opts ? { opts } : {}) });
+  if (l) l.qty++; else S.cart.items.push({ key, id: m.id, name: m.name, price, qty: 1, ...(opts ? { opts } : {}) });
   renderItems(); renderCart();
 }
 function chooseOptions(m, groups) {
   S.pick = { id: m.id, groups, sel: {} };
   modal(`
     <h3>${esc(m.name)}</h3>
-    <div class="hint">${rs(m.price)} · pick one of each</div>
+    <div class="hint">${m.price2 ? rs(m.price) + ' / ' + rs(m.price2) : rs(m.price)} · pick one of each</div>
     ${groups.map((g, gi) => `<div class="optg"><b>${esc(g.name)}</b><div class="chips">
-      ${g.choices.map((c, ci) => `<button class="chip" data-g="${gi}" onclick="pickOpt(${gi},${ci},this)">${esc(c)}</button>`).join('')}
+      ${g.choices.map((c, ci) => `<button class="chip" data-g="${gi}" onclick="pickOpt(${gi},${ci},this)">${esc(choiceLabel(c))}${c.priceKey && m[c.priceKey] ? ` · ${rs(m[c.priceKey])}` : ''}</button>`).join('')}
     </div></div>`).join('')}
     <button class="btn btn-primary btn-block" id="optAdd" disabled onclick="confirmOptions()">Add to order</button>
     <button class="btn btn-ghost btn-block" onclick="closeModal()">Cancel</button>`);
@@ -297,8 +309,11 @@ function pickOpt(gi, ci, el) {
 }
 function confirmOptions() {
   const { id, groups, sel } = S.pick;
+  const m = findItem(id), picked = groups.map((g, gi) => g.choices[sel[gi]]);
+  let price = m.price;
+  picked.forEach((c) => { if (c.priceKey && m[c.priceKey]) price = m[c.priceKey]; });
   $('#modal-root').innerHTML = '';
-  pushLine(findItem(id), groups.map((g, gi) => g.choices[sel[gi]]).join(' · '));
+  pushLine(m, picked.map(choiceLabel).join(' · '), price);
 }
 function changeQty(i, d) {
   const l = S.cart.items[i];
@@ -317,7 +332,9 @@ function pickTable(t) {
     return;
   }
   if (!open && S.cart.orderId) { S.cart = newCart(); } // switching away from an open bill
-  S.cart.type = 'dine'; S.cart.table = t; renderCart();
+  S.cart.type = 'dine';
+  S.cart.table = S.cart.table === t && !S.cart.orderId ? null : t; // tap again = no table (use name)
+  renderCart();
 }
 
 function loadOrder(id) {
@@ -346,7 +363,7 @@ function renderCart() {
         <b>${rs(l.price * l.qty)}</b>
       </div>`).join('') : '<p class="hint">Tap “Add to cart” on an item 👈</p>';
 
-  const canSend = c.items.length && (c.type === 'take' || c.table);
+  const canSend = cartReady();
   $('#cart').innerHTML = `
     <h2>Current order ${c.orderId ? `<span class="tag">Bill #${orders.find((o) => o.id === c.orderId)?.no}</span>` : ''}</h2>
     <div class="pill-group">
@@ -355,7 +372,8 @@ function renderCart() {
     </div>
     ${c.type === 'dine' ? `<div class="tables-mini">${tables}</div>` : ''}
     <div class="lines">${lines}</div>
-    ${c.type === 'take' ? `<input class="input" placeholder="Customer name (to call out when ready)" value="${esc(c.customer)}" oninput="S.cart.customer=this.value">` : ''}
+    <input class="input" id="custName" placeholder="${c.type === 'take' ? 'Customer name (to call out when ready)' : 'Customer name — use this or a table'}"
+      value="${esc(c.customer)}" oninput="S.cart.customer=this.value;updSendButtons()">
     <input class="input" placeholder="Note for kitchen (less sugar, extra shot…)" value="${esc(c.note)}" oninput="S.cart.note=this.value">
     <input class="input" type="number" min="0" inputmode="numeric" placeholder="Discount ₹ (max ${settings.maxDiscountPct}%)"
       value="${c.discount || ''}" onchange="setDiscount(this.value)">
@@ -363,10 +381,21 @@ function renderCart() {
     <div class="sum"><span>Discount</span><span>−${rs(m.discount)}</span></div>
     <div class="sum"><span>GST ${m.gstPct}%</span><span>${rs(m.gst)}</span></div>
     <div class="total"><span>Total</span><span>${rs(m.total)}</span></div>
-    <button class="btn btn-primary btn-block" ${canSend ? '' : 'disabled'} onclick="sendToKitchen()">
-      🔔 ${c.orderId ? 'Update order' : c.type === 'dine' ? 'Send to kitchen (reserve table)' : 'Send to kitchen'}</button>
-    <button class="btn btn-soft btn-block" ${canSend ? '' : 'disabled'} onclick="openPay()">💳 Settle bill & pay</button>
+    ${c.type === 'dine' && !c.table && !(c.customer || '').trim() && c.items.length ? '<p class="hint" id="needWho">Pick a table or type the customer name</p>' : ''}
+    <button class="btn btn-primary btn-block" data-send ${canSend ? '' : 'disabled'} onclick="sendToKitchen()">
+      🔔 ${c.orderId ? 'Update order' : c.type === 'dine' && c.table ? 'Send to kitchen (reserve table)' : 'Send to kitchen'}</button>
+    <button class="btn btn-soft btn-block" data-send ${canSend ? '' : 'disabled'} onclick="openPay()">💳 Settle bill & pay</button>
     <button class="btn btn-ghost btn-block" ${c.items.length || c.orderId ? '' : 'disabled'} onclick="clearCart()">${c.orderId ? 'Close (keep bill open)' : 'Clear'}</button>`;
+}
+
+// dine-in needs a table OR a customer name
+function cartReady() {
+  const c = S.cart;
+  return c.items.length > 0 && (c.type === 'take' || !!c.table || !!(c.customer || '').trim());
+}
+function updSendButtons() { // keep typing smooth: only flip the buttons
+  document.querySelectorAll('[data-send]').forEach((b) => (b.disabled = !cartReady()));
+  const h = $('#needWho'); if (h) h.hidden = cartReady();
 }
 
 function setDiscount(v) {
@@ -379,7 +408,8 @@ function setDiscount(v) {
 function sendToKitchen() {
   const wasNew = !S.cart.orderId;
   const o = saveCartAsOrder();
-  printKOT(o);
+  const kot = kotIfNeeded(o);
+  if (kot) { saveOrders(); Printer.print([kot]); }
   toast(wasNew ? `Bill #${o.no} sent to kitchen` : `Bill #${o.no} updated`);
   S.cart = newCart(); renderDesk();
 }
@@ -456,49 +486,69 @@ function completePay(id, method) {
   o.status = 'paid';
   o.payment = { method, received, change: received - o.total, paidAt: new Date().toISOString(), by: S.user.name };
   if (method === 'split') { const cash = Math.round(+$('#scash').value); Object.assign(o.payment, { cash, upi: o.total - cash }); }
+  const kot = kotIfNeeded(o);                       // pay-at-counter: kitchen slip goes out now
   saveOrders();
+  Printer.print([kot, Printer.cfg().autoBill ? billSpec(o) : null]);
   S.cart = newCart();
   modal(`
     <h3>Paid ✓</h3>
     <div class="big">${rs(o.total)}</div>
     <p class="hint" style="text-align:center">Bill #${o.no} · ${method.toUpperCase()}${method === 'cash' && o.payment.change > 0 ? ` · Return change <b>${rs(o.payment.change)}</b>` : ''}</p>
-    <button class="btn btn-soft btn-block" onclick="printBill('${o.id}')">🖨️ Print bill</button>
+    <div class="pill-group"><button class="btn btn-soft btn-block" onclick="printBill('${o.id}')">🖨️ Print bill</button>
+      <button class="btn btn-soft btn-block" onclick="printKOTNow('${o.id}')">👨‍🍳 Print KOT</button></div>
     <button class="btn btn-primary btn-block" onclick="closeModal();go('desk')">New order</button>`);
   if (S.view === 'desk') renderDesk();
 }
 
-/* ---------- PRINTING (works with any printer the tablet/laptop can see,
-   incl. 80mm thermal printers via the system print dialog) ---------- */
-function receiptRows(items) {
-  return items.map((l) => `<tr><td>${esc(lineLabel(l))}<br>${l.qty} × ${l.price}</td><td class="r">${(l.qty * l.price).toFixed(2)}</td></tr>`).join('');
-}
-function printBill(id) {
-  const o = orders.find((x) => x.id === id);
+/* ---------- PRINTING — slips are described here, js/printer.js prints them ---------- */
+const money = (n) => (+n).toFixed(2);
+function billSpec(o) {
   const d = new Date(o.payment?.paidAt || o.updatedAt);
-  $('#print-area').innerHTML = `<div class="receipt">
-    <div class="c"><b style="font-size:15px">${esc(settings.cafeName)}</b><br>${esc(settings.address)}${settings.gstin ? '<br>GSTIN: ' + esc(settings.gstin) : ''}</div><hr>
-    Bill #${o.no} &nbsp; ${d.toLocaleDateString('en-IN')} ${timeStr(d)}<br>
-    ${esc(whoFor(o))} · ${esc(o.staffName)}<hr>
-    <table>${receiptRows(o.items)}</table><hr>
-    <table>
-      <tr><td>Subtotal</td><td class="r">${o.subtotal.toFixed(2)}</td></tr>
-      ${o.discount ? `<tr><td>Discount</td><td class="r">-${o.discount.toFixed(2)}</td></tr>` : ''}
-      <tr><td>CGST ${o.gstPct / 2}%</td><td class="r">${(o.gst / 2).toFixed(2)}</td></tr>
-      <tr><td>SGST ${o.gstPct / 2}%</td><td class="r">${(o.gst / 2).toFixed(2)}</td></tr>
-      <tr><td><b>TOTAL</b></td><td class="r"><b>₹${o.total}</b></td></tr>
-      ${o.payment?.method === 'split'
-        ? `<tr><td>Paid cash</td><td class="r">${o.payment.cash}</td></tr><tr><td>Paid UPI</td><td class="r">${o.payment.upi}</td></tr>`
-        : o.payment ? `<tr><td>Paid (${o.payment.method.toUpperCase()})</td><td class="r">${o.payment.received}</td></tr>` : ''}
-    </table><hr><div class="c">Thank you! Visit again ☕</div></div>`;
-  window.print();
+  const p = o.payment;
+  return [
+    { c: settings.cafeName, big: true },
+    ...(settings.address ? [{ c: settings.address }] : []),
+    ...(settings.gstin ? [{ c: 'GSTIN: ' + settings.gstin }] : []),
+    '-',
+    { k: 'Bill #' + o.no, v: d.toLocaleDateString('en-IN') + ' ' + timeStr(d) },
+    { l: whoFor(o) + ' - ' + o.staffName },
+    '-',
+    ...o.items.flatMap((l) => [{ l: lineLabel(l) }, { k: `  ${l.qty} x ${l.price}`, v: money(l.qty * l.price) }]),
+    '-',
+    { k: 'Subtotal', v: money(o.subtotal) },
+    ...(o.discount ? [{ k: 'Discount', v: '-' + money(o.discount) }] : []),
+    { k: `CGST ${o.gstPct / 2}%`, v: money(o.gst / 2) },
+    { k: `SGST ${o.gstPct / 2}%`, v: money(o.gst / 2) },
+    { k: 'TOTAL', v: 'Rs ' + o.total, big: true },
+    ...(p?.method === 'split' ? [{ k: 'Paid cash', v: money(p.cash) }, { k: 'Paid UPI', v: money(p.upi) }]
+      : p ? [{ k: 'Paid ' + p.method.toUpperCase(), v: money(p.received) }, ...(p.change > 0 ? [{ k: 'Change', v: money(p.change) }] : [])] : [{ c: '** NOT PAID YET **', bold: true }]),
+    '-',
+    { c: 'Thank you! Visit again' },
+  ];
 }
-function printKOT(o) {
-  if (!settings.printKOT) return; // owner turns this on in Settings
-  $('#print-area').innerHTML = `<div class="receipt"><div class="c"><b>KOT</b> · Bill #${o.no}</div><hr>
-    ${esc(whoFor(o)).toUpperCase()} · ${timeStr(o.updatedAt)}<hr>
-    ${o.items.map((l) => `<b>${l.qty} ×</b> ${esc(lineLabel(l))}`).join('<br>')}
-    ${o.note ? `<hr>Note: ${esc(o.note)}` : ''}</div>`;
-  window.print();
+function kotSpec(o) {
+  return [
+    { c: 'KITCHEN ORDER', bold: true },
+    { c: whoFor(o), big: true },
+    { k: 'Bill #' + o.no, v: timeStr(o.updatedAt || o.createdAt) },
+    '-',
+    ...o.items.flatMap((l) => [{ l: `${l.qty} x ${l.name}`, big: true }, ...(l.opts ? [{ l: '   > ' + l.opts, bold: true }] : [])]),
+    ...(o.note ? ['-', { l: 'NOTE: ' + o.note, bold: true }] : []),
+    '-',
+  ];
+}
+// a fingerprint of the items, so the kitchen slip only prints again when items change
+const itemsSig = (o) => JSON.stringify(o.items.map((l) => [l.key || l.id, l.qty]));
+function kotIfNeeded(o) {
+  if (!Printer.cfg().autoKOT || o.kotSig === itemsSig(o)) return null;
+  o.kotSig = itemsSig(o);
+  return kotSpec(o);
+}
+function printBill(id) { Printer.print([billSpec(orders.find((x) => x.id === id))]); }
+function printKOTNow(id) {
+  const o = orders.find((x) => x.id === id);
+  o.kotSig = itemsSig(o); saveOrders();
+  Printer.print([kotSpec(o)]);
 }
 
 /* ---------- KITCHEN SCREEN ----------
@@ -577,7 +627,16 @@ function renderTables() {
         : `<button class="btn btn-soft" onclick="S.cart=newCart();S.cart.table=${t};go('desk')">New order</button>`}
     </div>`;
   }).join('');
-  $('#main').innerHTML = `<div class="page"><h2>Tables</h2><div class="tgrid">${cards}</div></div>`;
+  const byName = orders.filter((o) => o.status === 'open' && o.type === 'dine' && !o.table);
+  const nameCards = byName.map((o) => `<div class="tcard busy">
+      <div class="num name">${esc(o.customer || 'Guest')}</div>
+      <div class="st">NO TABLE</div>
+      <div class="amt">Bill #${o.no} · ${rs(o.total)} · since ${timeStr(o.createdAt)} ${kitchenTag(o)}</div>
+      <button class="btn btn-soft" onclick="loadOrder('${o.id}')">Open order</button>
+      <button class="btn btn-primary" onclick="showPay(orders.find(x=>x.id==='${o.id}'),'cash')">Settle bill</button>
+    </div>`).join('');
+  $('#main').innerHTML = `<div class="page"><h2>Tables</h2><div class="tgrid">${cards}</div>
+    ${byName.length ? `<h2 style="margin-top:26px">Seated by name</h2><div class="tgrid">${nameCards}</div>` : ''}</div>`;
 }
 
 /* ---------- MY ORDERS ---------- */
@@ -593,6 +652,7 @@ function renderMine() {
       <span class="status ${o.status}">${o.status === 'paid' ? 'PAID · ' + o.payment.method.toUpperCase() : o.status.toUpperCase()}</span>
       ${o.status === 'open' ? `<button class="btn btn-soft" onclick="loadOrder('${o.id}')">Open</button>` : ''}
       ${o.status === 'paid' ? `<button class="btn btn-ghost" onclick="printBill('${o.id}')">Reprint</button>` : ''}
+      ${o.status !== 'cancelled' && o.status !== 'refunded' ? `<button class="btn btn-ghost" onclick="printKOTNow('${o.id}')">KOT</button>` : ''}
     </div>`).join('');
   $('#main').innerHTML = `<div class="page">
     <h2>My orders today</h2>

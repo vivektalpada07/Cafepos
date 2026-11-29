@@ -10,7 +10,7 @@
 2. Open the link on the tablet in Chrome, then use menu > "Add to Home screen" / "Install app".
 3. It now opens full-screen like an app and keeps working if Wi-Fi drops.
 
-## Logins (change both in Owner > Settings on day one)
+## Logins (change these in Owner > Settings on day one)
 - Staff: ID `101`, password `1234`
 - Owner: password `1234`
 
@@ -60,3 +60,20 @@ Each device keeps the last ~120 days of orders; the cloud keeps everything.
 ## Supabase keep-alive
 `.github/workflows/keep-supabase-awake.yml` pings Supabase every 3 days so the free project doesn't pause.
 Check it under GitHub → Actions. Run it by hand there with "Run workflow".
+
+## Admins
+Owner → Settings → **Admin accounts**: add as many admins as you need (name + their own password).
+Each admin signs in on the **Owner** tab with just their password.
+
+## Dine-in without table numbers
+Type the **customer name** instead of (or as well as) picking a table. Tap a selected table again to un-select it.
+Name-only orders show under **Tables → Seated by name**.
+
+## Bluetooth receipt printer (58mm "Mobile Printer")
+Tap **🖨️** in the top bar (settings are per device):
+- **Bluetooth** — Chrome on Android / Windows: turn printer on → Connect printer → pick it.
+- **RawBT app** — Android: install "RawBT" from Play Store, pair the printer in Android Bluetooth settings,
+  pick it inside RawBT once. Most reliable for cheap printers.
+- **Print dialog** — any printer with a driver.
+Tick "Print KOT automatically" (kitchen slip on send/pay) and "Print bill automatically" (after payment).
+Use **Test print** to check. Reprint bill/KOT any time from **My orders**.
