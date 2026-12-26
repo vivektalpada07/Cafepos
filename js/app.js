@@ -218,7 +218,7 @@ function renderLogin() {
   const firstTime = typeof Sync !== 'undefined' && Sync.needsConnect();
   const r = firstTime ? 'owner' : S.loginRole;
   $('#app').innerHTML = `
-    <section class="login" style="--login-bg:url('images/bg.jpg')">
+    <section class="login">
       <div class="orbit"><div class="ring"></div>${foods}<div class="center brand">${logoHTML()}</div></div>
       <form class="login-card" onsubmit="event.preventDefault();${firstTime ? 'Sync.connect()' : 'login()'}">
         <h1>Welcome${firstTime ? '' : ' back'}</h1>

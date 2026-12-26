@@ -27,7 +27,7 @@ input,select,textarea{font:inherit;color:inherit}
 
 /* ---------- login ---------- */
 .login{min-height:100vh;display:grid;grid-template-columns:1.1fr 1fr;align-items:center;
-  background:var(--login-bg, linear-gradient(135deg,#f4ece3,#eadccd));background-size:cover;background-position:center;position:relative}
+  background:url("../images/bg.jpg") center/cover, linear-gradient(135deg,#f4ece3,#eadccd);position:relative}
 .login::before{content:"";position:absolute;inset:0;background:rgba(245,236,226,.82)}
 .login>*{position:relative}
 .orbit{position:relative;width:min(560px,44vw);aspect-ratio:1;margin:auto}
