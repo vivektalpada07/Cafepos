@@ -18,17 +18,28 @@
 <div id="toast"></div>
 <div id="print-area"></div>
 
-<script src="js/qrcode.js"></script>
-<script src="js/supabase.js"></script>
-<script src="js/config.js"></script>
-<script src="js/menu.js"></script>
-<script src="js/app.js"></script>
-<script src="js/owner.js"></script>
-<script src="js/printer.js"></script>
-<script src="js/sync.js"></script>
+<script src="js/store.js"></script>
 <script>
-  // with cloud: make sure this device is connected first, then show the app
-  Sync.start().catch((e) => console.error(e)).finally(() => { applyMenuVersion(); render(); });
+  // 1. load this device's data into memory (IndexedDB), 2. load the app, 3. connect the cloud
+  const APP_SCRIPTS = ['js/qrcode.js', 'js/supabase.js', 'js/config.js', 'js/menu.js',
+    'js/app.js', 'js/owner.js', 'js/printer.js', 'js/sync.js'];
+  function loadScripts(list) {
+    return new Promise((done, fail) => {
+      let left = list.length;
+      list.forEach((src) => {
+        const s = document.createElement('script');
+        s.src = src; s.async = false;                // keep the order
+        s.onload = () => { if (--left === 0) done(); };
+        s.onerror = () => fail(new Error('Could not load ' + src));
+        document.body.appendChild(s);
+      });
+    });
+  }
+  Store.init()
+    .then(() => loadScripts(APP_SCRIPTS))
+    .then(() => Sync.start().catch((e) => console.error(e)))
+    .then(() => { applyMenuVersion(); render(); })
+    .catch((e) => { document.getElementById('app').textContent = 'Could not start the app: ' + e.message; console.error(e); });
   if ('serviceWorker' in navigator && location.protocol !== 'file:') {
     navigator.serviceWorker.register('sw.js');
   }

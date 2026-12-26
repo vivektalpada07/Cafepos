@@ -2,8 +2,8 @@
    CLOUD SYNC (Supabase) — shares data between all cafe devices.
 
    How it works (in plain words):
-   1. Every save goes to this device first (localStorage) — so it's instant
-      and works with no internet.
+   1. Every save goes to this device first (IndexedDB, js/store.js) — so it's
+      instant and works with no internet.
    2. Changed records go into an "outbox" and are uploaded to Supabase.
       No internet? They wait and upload when it comes back.
    3. Other devices get the change live (Realtime) and update their screen.
@@ -19,15 +19,25 @@ const Sync = (() => {
   const KEEP_DAYS = 120; // this device keeps ~4 months of orders; the cloud keeps everything
   const KINDS = { orders: 'order', expenses: 'expense', menu: 'menu', staff: 'staff', settings: 'settings' };
 
-  // sync bookkeeping lives in "cv__" keys (never synced, never in backups)
+  // sync bookkeeping lives in "_" keys of the device store (never synced, never in backups)
   const L = {
-    get(k, d) { try { return JSON.parse(localStorage.getItem('cv__' + k)) ?? d; } catch { return d; } },
-    set(k, v) { localStorage.setItem('cv__' + k, JSON.stringify(v)); },
+    get(k, d) { return Store.get('_' + k) ?? d; },
+    set(k, v) { Store.set('_' + k, v); },
   };
   let known = L.get('known', {});   // "kind:id" -> fingerprint of what the cloud has
   let outbox = L.get('outbox', {}); // "kind:id" -> row waiting to upload
   let applying = false, flushing = false, lastError = '', started = false, pendingRender = false, timer, connected = false;
+  // the store batches the actual disk write, so calling this often is cheap
   const saveBook = () => { L.set('known', known); L.set('outbox', outbox); };
+  // Fingerprints of versions THIS device uploaded recently. When the cloud echoes an
+  // older one back after we already made a newer change, we must not apply it
+  // (that used to undo e.g. a "Sold out" switch a moment after tapping it).
+  const sent = new Map();   // "kind:id" → Set of fingerprints
+  function remember(k, f) {
+    if (!sent.has(k)) sent.set(k, new Set());
+    sent.get(k).add(f);
+    setTimeout(() => { const s = sent.get(k); if (s) { s.delete(f); if (!s.size) sent.delete(k); } }, 5 * 60000);
+  }
 
   /* ---------- small helpers ---------- */
   function fp(obj) { // fingerprint: short hash of a record's JSON
@@ -49,9 +59,21 @@ const Sync = (() => {
   }
 
   /* ---------- 1. local save → find what changed → outbox ---------- */
-  function onLocalSave(key, value) {
+  // changed = the records that changed (fast path: only those are checked).
+  // Without it every record of that key is compared (used for small lists and at start-up).
+  function onLocalSave(key, value, changed) {
     if (!enabled || !started || applying || !(key in KINDS)) return;
     const kind = KINDS[key];
+    if (changed && changed.length && key !== 'settings' && key !== 'menu') {
+      for (const r of changed) {
+        if (!r) continue;
+        const k = kind + ':' + r.id, f = fp(r);
+        if (known[k] !== f) { known[k] = f; outbox[k] = { kind, id: String(r.id), data: r, deleted: false }; }
+      }
+      saveBook(); badge();
+      clearTimeout(timer); timer = setTimeout(flush, 300);
+      return;
+    }
     const cur = recordsOf(key, value);
     for (const [k, data] of Object.entries(cur)) {
       const f = fp(data);
@@ -77,6 +99,7 @@ const Sync = (() => {
         const batch = keys.slice(i, i + 200).map((k) => [k, outbox[k]]);
         const { error } = await client.from('records').upsert(batch.map(([, row]) => row));
         if (error) throw error;
+        batch.forEach(([k, row]) => { if (!row.deleted) remember(k, fp(row.data)); });
         batch.forEach(([k, row]) => { if (outbox[k] === row) delete outbox[k]; }); // keep it if it changed meanwhile
       }
       lastError = '';
@@ -120,9 +143,20 @@ const Sync = (() => {
     if (!rows.length) return;
     const touched = new Set();
     const old = cutoff();
+    const changedOrders = []; let orderDeleted = false;
+    const index = {};   // key → Map(id → position), built once per batch
+    const posOf = (key, arr, id) => {
+      if (!index[key]) { index[key] = new Map(); arr.forEach((x, i) => index[key].set(x.id, i)); }
+      return index[key].has(id) ? index[key].get(id) : -1;
+    };
     for (const r of rows) {
       const k = r.kind + ':' + r.id;
       if (outbox[k]) continue; // we have a newer local change waiting to upload — ours wins
+      if (!r.deleted) {
+        const f = fp(r.data);
+        if (known[k] === f) continue;                       // same as what we have — nothing to do
+        if (sent.has(k) && sent.get(k).has(f)) continue;    // an older echo of our own upload — ignore
+      }
       const key = Object.keys(KINDS).find((x) => KINDS[x] === r.kind);
       if (!key) continue;
       touched.add(key);
@@ -130,27 +164,56 @@ const Sync = (() => {
         if (!r.deleted) settings = { ...DEFAULT_SETTINGS, ...r.data };
         continue;
       }
-      const arr = live(key), i = arr.findIndex((x) => x.id === r.id);
-      if (r.deleted) { if (i >= 0) arr.splice(i, 1); delete known[k]; continue; }
+      const arr = live(key), i = posOf(key, arr, r.id);
+      if (r.deleted) {
+        if (i >= 0) { arr.splice(i, 1); delete index[key]; if (key === 'orders') orderDeleted = true; }
+        delete known[k]; continue;
+      }
       if (key === 'orders' && r.data.status !== 'open' && dayKey(r.data.createdAt) < old) continue;
-      if (i >= 0) arr[i] = r.data; else arr.push(r.data);
+      if (i >= 0) arr[i] = r.data; else { arr.push(r.data); index[key].set(r.id, arr.length - 1); }
+      if (key === 'orders') changedOrders.push(r.data);
     }
     if (!touched.size) return;
-    if (touched.has('orders')) orders.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+    if (touched.has('orders') && changedOrders.length) {
+      // only re-sort when a new bill landed out of time order
+      const n = orders.length;
+      if (n > 1 && orders.some((o, j) => j > 0 && orders[j - 1].createdAt > o.createdAt)) orders.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+    }
     if (touched.has('menu')) menu.sort((a, b) => (a.pos ?? 0) - (b.pos ?? 0));
     applying = true;
     touched.forEach((key) => {
       const value = key === 'settings' ? settings : live(key);
+      if (key === 'orders' && !orderDeleted) {
+        // save + fingerprint only the bills that arrived (not all 1000s of them)
+        DB.set('orders', orders, changedOrders);
+        for (const o of changedOrders) { const k = 'order:' + o.id; if (!outbox[k]) known[k] = fp(o); }
+        return;
+      }
       DB.set(key, value);
       for (const [k, data] of Object.entries(recordsOf(key, value))) if (!outbox[k]) known[k] = fp(data);
     });
     applying = false;
     saveBook();
-    rerender();
+    rerenderSoon();
     if (touched.has('orders') && typeof onOrdersSynced === 'function') onOrdersSynced();
   }
 
+  // live updates from other devices arrive one by one: collect them and apply together
+  let inbox = [], inboxTimer = null;
+  function receive(row) {
+    inbox.push(row);
+    clearTimeout(inboxTimer);
+    inboxTimer = setTimeout(() => {
+      const rows = inbox; inbox = [];
+      apply(rows);
+      const max = rows.reduce((m, r) => (r.updated_at > m ? r.updated_at : m), L.get('lastPull', '') || '');
+      if (max) L.set('lastPull', max);
+    }, 120);
+  }
+
   /* ---------- 4. keep the screen fresh without disturbing typing ---------- */
+  let renderTimer = null;
+  function rerenderSoon() { clearTimeout(renderTimer); renderTimer = setTimeout(rerender, 150); } // one redraw per burst
   function rerender() {
     const a = document.activeElement;
     if ((a && /INPUT|SELECT|TEXTAREA/.test(a.tagName)) || document.querySelector('#modal-root .overlay')) { pendingRender = true; return; }
@@ -196,10 +259,7 @@ const Sync = (() => {
     flush();
     client.channel('cafe-records')
       .on('postgres_changes', { event: '*', schema: 'public', table: 'records' }, (p) => {
-        if (p.new && p.new.kind) {
-          apply([p.new]);
-          if (p.new.updated_at > (L.get('lastPull', '') || '')) L.set('lastPull', p.new.updated_at);
-        }
+        if (p.new && p.new.kind) receive(p.new);
       })
       .subscribe();
     window.addEventListener('online', () => { flush(); pull(); });
@@ -284,7 +344,8 @@ const Sync = (() => {
     if (n && !confirm(`${n} change(s) haven't uploaded yet and will be LOST. Disconnect anyway?`)) return;
     if (!n && !confirm('Disconnect this device from the cloud? You will need the cafe email + password to connect again.')) return;
     await client.auth.signOut();
-    ['known', 'outbox', 'lastPull'].forEach((k) => localStorage.removeItem('cv__' + k));
+    ['known', 'outbox', 'lastPull'].forEach((k) => Store.remove('_' + k));
+    await Store.flushNow();
     sessionStorage.removeItem('cv_user');
     location.reload();
   }

@@ -2,16 +2,17 @@
    CAFE POS — Part 1: Staff side
    Login · Order desk · Tables · My orders · Checkout (Cash / UPI QR) · Receipt
    Owner panel lives in js/owner.js
-   All data is stored on THIS device (localStorage). No server needed.
+   Data is kept on THIS device in IndexedDB (js/store.js) and, if set up,
+   synced to Supabase (js/sync.js).
 ================================================================ */
 
-/* ---------- storage ---------- */
+/* ---------- storage (fast, in memory + IndexedDB in the background — see js/store.js) ----------
+   DB.set('orders', orders, [o]) saves ONLY bill o. Leave the 3rd argument out to save everything. */
 const DB = {
-  get(k, d) { try { const v = JSON.parse(localStorage.getItem('cv_' + k)); return v ?? d; } catch { return d; } },
-  set(k, v) {
-    try { localStorage.setItem('cv_' + k, JSON.stringify(v)); }
-    catch (e) { alert('Device storage is full! Take a backup, then remove some menu photos or old data.'); return false; }
-    if (typeof Sync !== 'undefined') Sync.onLocalSave(k, v); // upload to cloud (js/sync.js)
+  get(k, d) { const v = Store.get(k); return v ?? d; },
+  set(k, v, changed) {
+    Store.set(k, v, changed);
+    if (typeof Sync !== 'undefined') Sync.onLocalSave(k, v, changed); // upload to cloud (js/sync.js)
     return true;
   },
 };
@@ -35,7 +36,25 @@ let staffList = DB.get('staff', [{ id: '101', name: 'Staff 1', pass: '1234' }]);
 let orders = DB.get('orders', []);
 let menu = DB.get('menu', null) || DEFAULT_MENU.map((m) => ({ ...m }));
 
-const saveOrders = () => DB.set('orders', orders);
+// pass the bill(s) that changed so only those are saved and synced
+const saveOrders = (...changed) => DB.set('orders', orders, changed.length ? changed : null);
+
+// Unique ids. (Old ids were just the clock in ms, so two bills made in the same
+// millisecond — e.g. on two tablets at once — got the same id and overwrote each other.)
+function uid(prefix) {
+  const dev = typeof Sync !== 'undefined' ? Sync.device() : '';
+  const rnd = (crypto.randomUUID ? crypto.randomUUID().replace(/-/g, '') : Math.random().toString(36).slice(2) + Math.random().toString(36).slice(2)).slice(0, 10);
+  return prefix + Date.now().toString(36) + (dev || '') + rnd;
+}
+// repair bills that already share an id (from the old bug) so none get lost
+(function fixDuplicateIds() {
+  const seen = new Set(), fixed = [];
+  orders.forEach((o) => {
+    if (seen.has(o.id)) { o.id = uid('o'); fixed.push(o); }
+    seen.add(o.id);
+  });
+  if (fixed.length) { console.warn('[pos] gave', fixed.length, 'duplicate bills a new id'); Store.set('orders', orders); }
+})();
 // Owner-panel accounts. Older data had one ownerPass — that becomes the first admin "Owner".
 function admins() {
   return Array.isArray(settings.admins) && settings.admins.length
@@ -78,7 +97,10 @@ const $ = (s) => document.querySelector(s);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const rs = (n) => (n < 0 ? '−₹' : '₹') + Math.abs(Math.round(n)).toLocaleString('en-IN');
 // local-date key (IST on the cafe tablet), e.g. 2026-11-13
-const dayKey = (d = new Date()) => new Date(d).toLocaleDateString('en-CA');
+const dayKey = (d = new Date()) => {   // fast (called for every bill on many screens)
+  const x = new Date(d);
+  return x.getFullYear() + '-' + String(x.getMonth() + 1).padStart(2, '0') + '-' + String(x.getDate()).padStart(2, '0');
+};
 const timeStr = (iso) => new Date(iso).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' });
 const findItem = (id) => menu.find((m) => m.id === id);
 // "Mexican Fiesta Bowl (Herb paneer · Quinoa)" — used on bills, kitchen, lists
@@ -142,7 +164,7 @@ function saveCartAsOrder() {
   }
   if (!o) {
     o = {
-      id: 'o' + Date.now(), no: nextBillNo(), createdAt: now,
+      id: uid('o'), no: nextBillNo(), createdAt: now,
       staffId: S.user.id, staffName: S.user.name, status: 'open', device: deviceCode(),
     };
     orders.push(o);
@@ -157,7 +179,7 @@ function saveCartAsOrder() {
     items, note: c.note,
     subtotal: m.subtotal, discount: m.discount, gstPct: m.gstPct, gst: m.gst, total: m.total,
   });
-  saveOrders();
+  saveOrders(o);
   return o;
 }
 
@@ -406,10 +428,12 @@ function setDiscount(v) {
 }
 
 function sendToKitchen() {
+  if (S.sending) return;                      // ignore a double-tap
+  S.sending = true; setTimeout(() => (S.sending = false), 800);
   const wasNew = !S.cart.orderId;
   const o = saveCartAsOrder();
   const kot = kotIfNeeded(o);
-  if (kot) { saveOrders(); Printer.print([kot]); }
+  if (kot) { saveOrders(o); Printer.print([kot]); }
   toast(wasNew ? `Bill #${o.no} sent to kitchen` : `Bill #${o.no} updated`);
   S.cart = newCart(); renderDesk();
 }
@@ -482,12 +506,13 @@ function updChange(total) {
 
 function completePay(id, method) {
   const o = orders.find((x) => x.id === id);
+  if (!o || o.status === 'paid') return;      // already paid (double-tap, or another device)
   const received = method === 'cash' ? +$('#recv').value : o.total;
   o.status = 'paid';
   o.payment = { method, received, change: received - o.total, paidAt: new Date().toISOString(), by: S.user.name };
   if (method === 'split') { const cash = Math.round(+$('#scash').value); Object.assign(o.payment, { cash, upi: o.total - cash }); }
   const kot = kotIfNeeded(o);                       // pay-at-counter: kitchen slip goes out now
-  saveOrders();
+  saveOrders(o);
   Printer.print([kot, Printer.cfg().autoBill ? billSpec(o) : null]);
   S.cart = newCart();
   modal(`
@@ -547,7 +572,7 @@ function kotIfNeeded(o) {
 function printBill(id) { Printer.print([billSpec(orders.find((x) => x.id === id))]); }
 function printKOTNow(id) {
   const o = orders.find((x) => x.id === id);
-  o.kotSig = itemsSig(o); saveOrders();
+  o.kotSig = itemsSig(o); saveOrders(o);
   Printer.print([kotSpec(o)]);
 }
 
@@ -583,7 +608,7 @@ function renderKitchen() {
 function setKitchen(id, st) {
   const o = orders.find((x) => x.id === id);
   o.kitchen = st; if (st === 'ready') o.readyAt = new Date().toISOString();
-  saveOrders(); renderKitchen();
+  saveOrders(o); renderKitchen();
 }
 let audioCtx;
 function beep() {

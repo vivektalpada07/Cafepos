@@ -184,7 +184,8 @@ function exportCSV() {
 function exportJSON() {
   const data = {};
   // cv__ keys are sync bookkeeping for this device only — not part of the backup
-  Object.keys(localStorage).filter((k) => k.startsWith('cv_') && !k.startsWith('cv__')).forEach((k) => (data[k] = localStorage.getItem(k)));
+  // same file format as before; '_' keys are this device's sync bookkeeping and stay out
+  Store.keys().filter((k) => !k.startsWith('_')).forEach((k) => (data['cv_' + k] = JSON.stringify(Store.get(k))));
   download(`cafe-backup-${dayKey()}.json`, JSON.stringify({ app: 'cafe-pos', at: new Date().toISOString(), data }), 'application/json');
   DB.set('lastBackup', new Date().toISOString());
   toast('Backup downloaded');
@@ -198,9 +199,9 @@ function restoreJSON(file) {
       if (j.app !== 'cafe-pos') throw new Error('Not a cafe backup file');
       const cloudWarn = Sync.enabled ? '\n\nCloud sync is ON: this also replaces the data on ALL devices (orders made after this backup will be removed).' : '';
       if (!confirm(`Restore backup from ${new Date(j.at).toLocaleString('en-IN')}?\nThis REPLACES all current data on this device.${cloudWarn}`)) return;
-      Object.keys(localStorage).filter((k) => k.startsWith('cv_') && !k.startsWith('cv__')).forEach((k) => localStorage.removeItem(k));
-      Object.entries(j.data).filter(([k]) => !k.startsWith('cv__')).forEach(([k, v]) => localStorage.setItem(k, v));
-      alert('Restored. The app will reload.'); location.reload();
+      const entries = {};
+      Object.entries(j.data).filter(([k]) => k.startsWith('cv_') && !k.startsWith('cv__')).forEach(([k, v]) => { entries[k.slice(3)] = JSON.parse(v); });
+      Store.replaceAll(entries).then(() => { alert('Restored. The app will reload.'); location.reload(); });
     } catch (e) { alert('Could not restore: ' + e.message); }
   };
   r.readAsText(file);
@@ -246,7 +247,7 @@ function voidOrder(id, status) {
   const reason = prompt(`${word} bill #${o.no} (${rs(o.total)})?\nType a reason (required):`);
   if (!reason || !reason.trim()) return;
   o.status = status; o.voidReason = reason.trim() + ' — ' + S.user.name; o.updatedAt = new Date().toISOString();
-  saveOrders(); toast(`Bill #${o.no} ${status}`); ownerOrders();
+  saveOrders(o); toast(`Bill #${o.no} ${status}`); ownerOrders();
 }
 
 /* ================================================================
@@ -281,7 +282,7 @@ function ownerExpenses() {
 function addExpense() {
   const amount = +$('#eamt').value;
   if (!(amount > 0)) return toast('Enter an amount');
-  expenses.push({ id: 'e' + Date.now(), date: $('#ed').value || dayKey(), cat: $('#ec').value, desc: $('#edesc').value.trim(), amount });
+  expenses.push({ id: uid('e'), date: $('#ed').value || dayKey(), cat: $('#ec').value, desc: $('#edesc').value.trim(), amount });
   saveExpenses(); toast('Expense added'); ownerExpenses();
 }
 function delExpense(id) {
@@ -337,7 +338,7 @@ function addMenuItem() {
   const name = $('#mn').value.trim(), price = +$('#mp').value;
   if (!name || !(price > 0)) return toast('Enter a name and price');
   const cat = $('#mc').value;
-  menu.push({ id: 'm' + Date.now(), cat, name, price, emoji: CATEGORIES.find((c) => c.id === cat).icon, img: '', available: true });
+  menu.push({ id: uid('m'), cat, name, price, emoji: CATEGORIES.find((c) => c.id === cat).icon, img: '', available: true });
   saveMenu(); toast(name + ' added'); ownerMenu();
 }
 function delItem(id) {
@@ -442,7 +443,7 @@ function addAdmin() {
   const name = $('#aname').value.trim(), pass = $('#apass').value.trim();
   if (!name) return toast('Enter the admin name');
   if (!adminPassOk(pass)) return;
-  saveAdmins([...admins(), { id: 'a' + Date.now(), name, pass }]);
+  saveAdmins([...admins(), { id: uid('a'), name, pass }]);
   toast(name + ' added as admin'); ownerSettings();
 }
 function delAdmin(id) {

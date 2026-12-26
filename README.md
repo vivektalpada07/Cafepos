@@ -28,7 +28,8 @@
 - After changing files on the live site, bump `CACHE = 'cafe-pos-v1'` in `sw.js` to v2, v3, etc.
 
 ## Important
-Data is saved in the browser on ONE device. Don't "clear browsing data" on the tablet.
+Each device keeps its data in the browser's IndexedDB (fast, large; see `js/store.js`) and,
+with cloud sync on, in Supabase. Don't "clear browsing data" on a tablet that isn't synced.
 Take a Full backup (JSON) every week and keep it somewhere safe.
 Passwords are only a light lock for staff, not bank-level security.
 
@@ -77,3 +78,10 @@ Tap **🖨️** in the top bar (settings are per device):
 - **Print dialog** — any printer with a driver.
 Tick "Print KOT automatically" (kitchen slip on send/pay) and "Print bill automatically" (after payment).
 Use **Test print** to check. Reprint bill/KOT any time from **My orders**.
+
+## Storage & speed (Dec 2026 update)
+- Data lives in IndexedDB, not localStorage (which was ~5 MB and froze the screen).
+- Saving a bill writes only that bill (~2 ms with 3,000 bills + menu photos).
+- Bill ids are unique per device (old clock-only ids could clash on two tablets).
+- A tiny journal keeps bills saved in the last instant before the app closed.
+- First start after updating copies the old data across automatically.
